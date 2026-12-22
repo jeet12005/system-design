@@ -1,0 +1,125 @@
+{
+  "id": "recommendation-system",
+  "title": "Recommendation system",
+  "track": "ai",
+  "difficulty": "hard",
+  "summary": "Pick 20 videos a person will enjoy out of 10 million, in a fifth of a second, and learn from what they do next.",
+  "requirements": {
+    "functional": ["Fill the home page with recommended videos", "React to what the user just watched", "Give new videos and new users a fair start", "Avoid showing the same kind of thing over and over"],
+    "nonFunctional": ["A page of picks in under 200 ms", "If the models fail, the page still shows something decent", "A better model can be tested on a small share of users"]
+  },
+  "estimates": [
+    {"label": "Page loads", "value": "about 5,800 per second, 17,000 at peak", "how": "50M daily users x 10 pages = 500M / 86,400 seconds, with peaks at 3 times that"},
+    {"label": "Scores at peak", "value": "about 8.7M per second", "how": "17,400 pages x 500 candidates each"},
+    {"label": "Scoring everything instead", "value": "174 billion per second", "how": "17,400 pages x 10M videos. This is why there are two stages."},
+    {"label": "Video vectors", "value": "about 5 GB", "how": "10M videos x 128 numbers x 4 bytes"},
+    {"label": "User actions", "value": "about 116,000 per second", "how": "50M users x 200 views, clicks, and skips a day / 86,400 seconds"}
+  ],
+  "api": [
+    {"method": "GET", "path": "/home", "does": "Returns 20 recommended videos, each with a tracking ID"},
+    {"method": "POST", "path": "/events", "does": "Records what was shown, clicked, watched, or skipped"},
+    {"method": "POST", "path": "/videos/{id}/not-interested", "does": "Tells the system to show fewer like this"}
+  ],
+  "dataModel": [
+    {"name": "user_features", "fields": ["user_id (key)", "last 50 videos watched", "favorite topics", "watch time per topic"], "note": "Updated within a minute or so of each action."},
+    {"name": "video_features", "fields": ["video_id (key)", "topic", "age", "share of people who finish it", "vector"], "note": "A mix of facts and running counts."},
+    {"name": "impressions", "fields": ["request_id", "video_id", "position", "features used", "watched seconds"], "note": "What was shown, with the exact inputs the model saw. This becomes training data."}
+  ],
+  "nodes": [
+    {"id": "app", "kind": "client", "label": "App", "col": 0, "row": 1, "what": "Shows the picks and reports what the user watches and skips.", "why": "Skips are as useful as clicks. Without them the models see only half the story.", "fails": "It shows the last page it saved.", "alternatives": [{"name": "Email with weekly picks", "tradeoff": "No need for speed, but it cannot react to what someone watched today."}]},
+    {"id": "events", "kind": "stream", "label": "Activity stream", "col": 0, "row": 3, "what": "Carries every view, click, and skip.", "why": "Fresh signals and training data both start here.", "fails": "The app holds events and sends them later. Picks get less current.", "alternatives": [{"name": "Daily log files", "tradeoff": "Cheaper, but today's interests show up tomorrow."}]},
+    {"id": "rec", "kind": "service", "label": "Recommendation service", "col": 1, "row": 1, "what": "Runs the steps: get candidates, score them, apply rules for variety, and return 20.", "why": "It enforces a time limit for each step and has a fallback for each.", "fails": "Other copies take over. As a last resort, the app shows popular videos.", "alternatives": [{"name": "Make every user's list overnight", "tradeoff": "Very simple to serve, but ignores anything the user did today."}]},
+    {"id": "tower", "kind": "embedding-model", "label": "User model", "col": 1, "row": 0, "what": "Turns a user's recent activity into a vector: a list of numbers. Videos this user would like have vectors close to it.", "why": "It turns 'what might this person like' into 'which points are nearby', which computers answer fast.", "fails": "Use the vector from the user's last visit, or go straight to popular videos.", "alternatives": [{"name": "Find similar users", "tradeoff": "Easy to explain, but struggles with new users and grows slow with many."}]},
+    {"id": "ann", "kind": "vector-db", "label": "Video vector index", "col": 2, "row": 0, "what": "Finds the 400 or so videos with vectors closest to the user's, out of 10 million.", "why": "It cuts 10 million down to a few hundred in about 10 ms.", "fails": "Popular videos and followed channels fill in. Picks become less personal.", "alternatives": [{"name": "Lists by topic", "tradeoff": "Needs no model, but misses links between topics."}]},
+    {"id": "popular", "kind": "cache", "label": "Popular and new videos", "col": 2, "row": 1, "what": "Keeps lists of trending, recent, and followed videos, ready to use.", "why": "New videos have no history, so the models cannot rate them well. These lists give them a chance.", "fails": "Vector search still supplies candidates. Keep an old copy of the list for emergencies.", "alternatives": [{"name": "Only use the vector index", "tradeoff": "One source, but new videos and new users do badly."}]},
+    {"id": "ranker", "kind": "model-server", "label": "Ranking model", "col": 2, "row": 2, "what": "Looks closely at each of 500 candidates and predicts how long this user will watch it.", "why": "With only 500 to check, it can use hundreds of details about the user, the video, and the moment.", "fails": "Show candidates in the order they were found. Quality drops, but the page works.", "alternatives": [{"name": "One model for everything", "tradeoff": "Less to maintain, but it is either too slow for 10 million or too simple for the final order."}]},
+    {"id": "features", "kind": "feature-store", "label": "Feature store", "col": 3, "row": 2, "what": "Holds facts about users and videos that models use as input, such as topics watched this week. They are called features.", "why": "The ranking model needs thousands of these per page, in a few milliseconds.", "fails": "Use default values. The ranking gets worse but does not stop.", "alternatives": [{"name": "Send features from the app", "tradeoff": "No lookup, but the app knows little and can be tampered with."}]},
+    {"id": "pipeline", "kind": "worker", "label": "Feature pipeline", "col": 2, "row": 3, "what": "Turns raw events into features, such as counts for the last hour, and saves all events for training.", "why": "Using one piece of code for live and training data keeps the two the same.", "fails": "Features stop updating. Models work with older values for a while.", "alternatives": [{"name": "Separate code for live and training", "tradeoff": "Each is easier to write, but small differences quietly ruin the model."}]},
+    {"id": "lake", "kind": "object-storage", "label": "Training data", "col": 4, "row": 3, "what": "Stores what was shown, the features at that moment, and what the user did.", "why": "A model learns from millions of examples of 'we showed this, and they did that'.", "fails": "Training waits. Live picks are not affected.", "alternatives": [{"name": "Data warehouse", "tradeoff": "Easier to query with SQL, but costs more for training on everything."}]},
+    {"id": "trainer", "kind": "worker", "label": "Training job", "col": 4, "row": 1, "what": "Trains new models every day, tests them on recent data, and publishes the ones that do better.", "why": "Tastes and videos change, so a model from last month is already worse.", "fails": "Yesterday's models stay in use. Alert after a few days.", "alternatives": [{"name": "Keep learning from each event live", "tradeoff": "Reacts fastest, but one bad hour of data can spoil the model."}]}
+  ],
+  "edges": [
+    {"from": "app", "to": "rec", "label": "load home page"},
+    {"from": "app", "to": "events", "label": "views, skips"},
+    {"from": "rec", "to": "tower", "label": "user to vector"},
+    {"from": "rec", "to": "ann", "label": "closest videos"},
+    {"from": "rec", "to": "popular", "label": "trending, new"},
+    {"from": "rec", "to": "ranker", "label": "score 500"},
+    {"from": "ranker", "to": "features", "label": "look up details"},
+    {"from": "events", "to": "pipeline", "label": "every action"},
+    {"from": "pipeline", "to": "features", "label": "fresh values"},
+    {"from": "pipeline", "to": "lake", "label": "keep for training"},
+    {"from": "lake", "to": "trainer", "label": "past examples"},
+    {"from": "trainer", "to": "ann", "label": "new video vectors"},
+    {"from": "trainer", "to": "ranker", "label": "new model"}
+  ],
+  "flows": [
+    {"id": "serve", "title": "Fill the home page", "steps": [
+      {"from": "app", "to": "rec", "text": "The user opens the app."},
+      {"from": "rec", "to": "tower", "text": "The service turns recent activity into a vector."},
+      {"from": "rec", "to": "ann", "text": "It asks for the 400 closest videos."},
+      {"from": "rec", "to": "popular", "text": "It adds 100 trending, new, and followed ones."},
+      {"from": "rec", "to": "ranker", "text": "It sends all 500 for scoring."},
+      {"from": "ranker", "to": "features", "text": "The model's inputs are fetched in one go."},
+      {"from": "ranker", "to": "rec", "text": "Each candidate gets a predicted watch time."},
+      {"from": "rec", "to": "app", "text": "The service removes videos already seen, limits each channel to two, and returns 20."}
+    ]},
+    {"id": "react", "title": "React to a view", "steps": [
+      {"from": "app", "to": "events", "text": "The user watches a cooking video to the end."},
+      {"from": "events", "to": "pipeline", "text": "The event is picked up within seconds."},
+      {"from": "pipeline", "to": "features", "text": "Their recent videos and topics are updated. The next page will show it."},
+      {"from": "pipeline", "to": "lake", "text": "The event is saved with what was shown."}
+    ]},
+    {"id": "learn", "title": "Train a better model", "steps": [
+      {"from": "lake", "to": "trainer", "text": "The job reads recent weeks of examples."},
+      {"from": "trainer", "to": "ranker", "text": "The new model wins on recent data it has not seen, so it goes to 1% of users first."},
+      {"from": "trainer", "to": "ann", "text": "Videos get vectors from the new model, in a new index. It goes live together with the user model it was trained with."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Why two stages?", "body": "A careful model is too slow for 10 million videos, and a fast one is not good enough for the final order. So a fast stage finds a few hundred that might fit, and a careful one puts them in order. The first stage only has to avoid missing good videos. The second has to get the order right. Most large recommendation systems work like this."},
+    {"title": "Vectors for users and videos", "body": "Two models are trained together: one turns a user into a vector, the other a video. Training moves the two closer when the user liked the video, and apart when not. Video vectors are computed ahead of time and stored. Only the user's is computed live. The two must come from the same training run, or the distances mean nothing."},
+    {"title": "New videos and new users", "body": "A new video has no views, so use what you know: title, topic, channel. Then show it to a small audience and see. For a new user, start with popular videos in their language and ask for a few interests. Some picks should always be a bit of a gamble, or the system never learns anything new."},
+    {"title": "What should the model aim for?", "body": "If you train on clicks, you get misleading titles. Watch time is better, but favors long videos. Most systems predict several things, such as finishing, liking, and reporting, and combine them. Then test on real users with an A/B test: a random group gets the new model, and you compare. Doing well on old data does not prove people will like it."}
+  ],
+  "tradeoffs": [
+    {"choice": "Two stages", "instead": "One model for all videos", "because": "It is the only way to consider 10 million items in 200 ms."},
+    {"choice": "Log features as they were used", "instead": "Rebuild them later for training", "because": "Rebuilt values can include things that happened after the pick, which teaches the model to cheat."},
+    {"choice": "Rules after the model", "instead": "Trust the model's order", "because": "Variety and safety limits are easier to guarantee in a few lines of code."}
+  ],
+  "terms": [
+    {"term": "Candidate", "meaning": "A video that made the short list and will be scored."},
+    {"term": "Embedding", "meaning": "A list of numbers that stands for a thing, so that similar things have similar numbers."},
+    {"term": "Feature", "meaning": "One input to a model, such as videos watched today."},
+    {"term": "Feature store", "meaning": "A place that keeps features for live use and for training, with the same values in both."},
+    {"term": "Cold start", "meaning": "Having too little history about a new user or item to make good guesses."},
+    {"term": "A/B test", "meaning": "Giving two random groups different versions and comparing results."},
+    {"term": "Training-serving skew", "meaning": "When a model sees different data live than it did in training, which makes it worse."},
+    {"term": "Approximate nearest neighbor", "meaning": "Finding points that are very likely the closest ones, much faster than checking all."}
+  ],
+  "practice": {
+    "prompt": "Design the home page of a video app with 50 million daily users and 10 million videos. Pick 20 videos per visit in under 200 ms, use what the person watched a minute ago, and show something sensible if the models are down.",
+    "hints": ["You cannot score 10 million videos per visit. How do you get down to a few hundred quickly?", "A video was uploaded 5 minutes ago. How will anyone ever see it?", "What must be saved today so that tomorrow's model is better?", "The careful model is down. What does the page show?"],
+    "distractors": [
+      {"id": "x-llm", "kind": "llm", "label": "Language model writing the list", "whyNot": "Scoring 500 videos in a few milliseconds is a job for a small, fast ranking model."},
+      {"id": "x-search", "kind": "search-index", "label": "Keyword search", "whyNot": "The user typed nothing. There are no words to match."},
+      {"id": "x-sql", "kind": "sql-db", "label": "Rules table", "whyNot": "Handwritten rules per user cannot keep up with 50 million people and 10 million videos."},
+      {"id": "x-guard", "kind": "reranker", "label": "Text reranker", "whyNot": "It compares a written question with text passages. Here the inputs are behavior, not sentences."}
+    ],
+    "optionalNodes": ["popular"],
+    "acceptedEdges": [
+      {"from": "rec", "to": "features", "note": "Fine if the service fetches features and passes them on."},
+      {"from": "tower", "to": "features", "note": "Fine. The user model needs recent activity."},
+      {"from": "trainer", "to": "tower", "note": "Correct. The user model comes from the same training run."},
+      {"from": "rec", "to": "events", "note": "Fine for logging what was shown on the server."},
+      {"from": "rec", "to": "lake", "note": "Fine if the service saves what was shown directly."},
+      {"from": "pipeline", "to": "popular", "note": "Fine. Trending lists come from the same events."},
+      {"from": "trainer", "to": "features", "note": "Fine if training reads past values from the feature store."}
+    ]
+  },
+  "sources": [
+    {"title": "Covington et al.: Deep neural networks for YouTube recommendations", "url": "https://research.google/pubs/deep-neural-networks-for-youtube-recommendations/"},
+    {"title": "Google: Recommendation systems overview", "url": "https://developers.google.com/machine-learning/recommendation/overview/types"},
+    {"title": "Google: Rules of machine learning", "url": "https://developers.google.com/machine-learning/guides/rules-of-ml/"}
+  ]
+}

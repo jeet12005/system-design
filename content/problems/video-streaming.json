@@ -1,0 +1,123 @@
+{
+  "id": "video-streaming",
+  "title": "Video streaming",
+  "track": "software",
+  "difficulty": "hard",
+  "summary": "Accept large video uploads, convert them for every screen and connection, and play them without buffering.",
+  "requirements": {
+    "functional": ["Creators upload videos of up to several hours", "Viewers play a video on a phone, laptop, or TV", "Quality adapts to the viewer's connection", "Show title, length, and processing status"],
+    "nonFunctional": ["Playback starts in under 2 seconds", "An upload survives a dropped connection", "A short video is ready within minutes of the upload"]
+  },
+  "estimates": [
+    {"label": "New video", "value": "1M minutes a day", "how": "100,000 uploads x 10 minutes each"},
+    {"label": "Raw uploads", "value": "about 100 TB a day", "how": "100,000 uploads x 1 GB each"},
+    {"label": "Converted copies", "value": "about 90 TB a day", "how": "12 Mbps for all qualities together x 600 seconds / 8 = 900 MB per video x 100,000"},
+    {"label": "Peak viewing", "value": "25 Tbps", "how": "5M people watching x 5 Mbps. If the CDN serves 95%, storage still sends 1.25 Tbps."}
+  ],
+  "api": [
+    {"method": "POST", "path": "/videos", "does": "Creates a video and returns URLs for uploading it in parts"},
+    {"method": "POST", "path": "/videos/{id}/complete", "does": "Says that all parts are uploaded"},
+    {"method": "GET", "path": "/videos/{id}", "does": "Returns the title, status, and playlist address"},
+    {"method": "GET", "path": "/{id}/master.m3u8", "does": "The playlist that lists every quality, served by the CDN"}
+  ],
+  "dataModel": [
+    {"name": "videos", "fields": ["video_id (key)", "owner_id", "title", "status: uploading, processing, ready, failed", "playlist_url"], "note": "Small rows that are read on every page view."},
+    {"name": "jobs", "fields": ["video_id", "chunk", "quality", "status", "attempts"], "note": "Tracks progress, so a failed chunk is redone alone."},
+    {"name": "segments", "fields": ["/{video_id}/{quality}/{number}"], "note": "Files in object storage, a few seconds of video each. They never change once written."}
+  ],
+  "nodes": [
+    {"id": "creator", "kind": "client", "label": "Creator", "col": 0, "row": 0, "what": "Uploads a video file in parts and watches its progress.", "why": "Large files need special care on weak connections.", "fails": "If the connection drops, only the unfinished parts are sent again.", "alternatives": [{"name": "Upload the file in one request", "tradeoff": "Simpler, but a failure at 95% means starting over."}]},
+    {"id": "viewer", "kind": "client", "label": "Viewer", "col": 0, "row": 2, "what": "Plays the video. It picks the quality of each few-second segment based on how fast the last ones arrived.", "why": "Only the player knows how good its connection is right now.", "fails": "If the network slows, it switches to a lower quality before the buffer runs out.", "alternatives": [{"name": "Server picks the quality", "tradeoff": "Simpler players, but the server reacts later to changes."}]},
+    {"id": "api", "kind": "service", "label": "Video API", "col": 1, "row": 1, "what": "Creates videos, hands out upload URLs, and returns video details.", "why": "It handles small requests only. The heavy bytes go around it.", "fails": "New uploads and page loads fail, but videos that are already playing continue from the CDN.", "alternatives": [{"name": "Separate upload and playback APIs", "tradeoff": "A burst of uploads cannot hurt viewers, with one more service to run."}]},
+    {"id": "raw", "kind": "object-storage", "label": "Raw uploads", "col": 1, "row": 0, "what": "Stores the original file exactly as uploaded.", "why": "Originals are needed again when a better video format comes along.", "fails": "Object stores keep several copies. If it is unavailable, uploads pause and resume.", "alternatives": [{"name": "Delete originals after converting", "tradeoff": "Saves about 100 TB a day, but you can never re-encode from full quality."}]},
+    {"id": "orch", "kind": "scheduler", "label": "Workflow manager", "col": 2, "row": 1, "what": "Splits a video into chunks, creates a task for each chunk and quality, and notes when all are done.", "why": "A video is ready only when hundreds of small tasks have finished. Something has to keep track.", "fails": "Its progress is saved, so a restart continues where it stopped.", "alternatives": [{"name": "Each step triggers the next", "tradeoff": "No central piece, but it is hard to see where a stuck video is."}]},
+    {"id": "meta", "kind": "sql-db", "label": "Video details", "col": 2, "row": 2, "what": "Stores titles, owners, status, and playlist addresses.", "why": "The data is small and relational, and the page needs it before playback.", "fails": "Read replicas keep pages loading. New uploads wait.", "alternatives": [{"name": "Document store", "tradeoff": "Flexible fields per video, but listing by owner and date needs extra indexes."}]},
+    {"id": "tasks", "kind": "queue", "label": "Task queue", "col": 3, "row": 1, "what": "Holds conversion tasks until a worker is free, and collects the results.", "why": "Uploads arrive in bursts, and converting takes minutes.", "fails": "Videos stay in processing for longer. Nothing is lost if the queue is durable.", "alternatives": [{"name": "Start a job per upload directly", "tradeoff": "Fine at low volume, but there is no buffer when a thousand uploads arrive at once."}]},
+    {"id": "workers", "kind": "worker", "label": "Conversion workers", "col": 4, "row": 0, "what": "Reads one chunk of the original and encodes it at one quality.", "why": "Fifty workers on 50 chunks finish long before one worker on the whole file.", "fails": "The task goes back to the queue and another worker does it. The output file name is the same, so a repeat just overwrites it.", "alternatives": [{"name": "Hardware encoders", "tradeoff": "Much faster per machine, with slightly larger files at the same quality."}]},
+    {"id": "encoded", "kind": "object-storage", "label": "Playable segments", "col": 5, "row": 1, "what": "Stores every segment at every quality, plus the playlists.", "why": "These are plain files that never change, which suits both object storage and CDNs.", "fails": "The CDN keeps serving what it has cached. Rare videos fail to load.", "alternatives": [{"name": "Convert when someone watches", "tradeoff": "Saves storage for videos nobody plays, but the first viewer waits."}]},
+    {"id": "cdn", "kind": "cdn", "label": "CDN", "col": 1, "row": 3, "what": "Keeps popular segments in many cities and serves them to viewers nearby.", "why": "No single data center can send 25 Tbps, and distance slows down every segment.", "fails": "The player tries a second CDN, or a farther location at lower quality.", "alternatives": [{"name": "Your own servers inside internet providers", "tradeoff": "Netflix does this. It is cheaper at huge scale and pointless below it."}]}
+  ],
+  "edges": [
+    {"from": "creator", "to": "api", "label": "create upload"},
+    {"from": "creator", "to": "raw", "label": "upload parts"},
+    {"from": "viewer", "to": "api", "label": "video details"},
+    {"from": "viewer", "to": "cdn", "label": "playlist, segments"},
+    {"from": "api", "to": "meta", "label": "read and write"},
+    {"from": "raw", "to": "orch", "label": "upload finished"},
+    {"from": "orch", "to": "meta", "label": "status"},
+    {"from": "orch", "to": "tasks", "label": "chunk tasks, results"},
+    {"from": "tasks", "to": "workers", "label": "one chunk"},
+    {"from": "raw", "to": "workers", "label": "read chunk"},
+    {"from": "workers", "to": "encoded", "label": "write segments"},
+    {"from": "encoded", "to": "cdn", "label": "on cache miss"}
+  ],
+  "flows": [
+    {"id": "upload", "title": "Upload and convert", "steps": [
+      {"from": "creator", "to": "api", "text": "The creator starts an upload."},
+      {"from": "api", "to": "meta", "text": "A row is saved with status uploading."},
+      {"from": "api", "to": "creator", "text": "The API returns a short-lived URL for each part."},
+      {"from": "creator", "to": "raw", "text": "The file goes straight to storage, several parts at a time."},
+      {"from": "raw", "to": "orch", "text": "Storage announces that the file is complete."},
+      {"from": "orch", "to": "tasks", "text": "The manager creates one task per chunk and quality."},
+      {"from": "tasks", "to": "workers", "text": "Each free worker takes a task."},
+      {"from": "raw", "to": "workers", "text": "It reads just its chunk of the original."},
+      {"from": "workers", "to": "encoded", "text": "It writes the finished segments."},
+      {"from": "workers", "to": "tasks", "text": "It marks the task as done."},
+      {"from": "tasks", "to": "orch", "text": "The last task is done, so the manager writes the playlist."},
+      {"from": "orch", "to": "meta", "text": "The video is now ready."}
+    ]},
+    {"id": "play", "title": "Watch a video", "steps": [
+      {"from": "viewer", "to": "api", "text": "The viewer opens the page."},
+      {"from": "api", "to": "meta", "text": "The API reads the title and playlist address."},
+      {"from": "api", "to": "viewer", "text": "The player gets the address."},
+      {"from": "viewer", "to": "cdn", "text": "It fetches the playlist, then the first segments at a safe quality."},
+      {"from": "cdn", "to": "viewer", "text": "Popular segments come from a server nearby."}
+    ]},
+    {"id": "miss", "title": "A rarely watched video", "steps": [
+      {"from": "viewer", "to": "cdn", "text": "The player asks for a segment that is not cached."},
+      {"from": "encoded", "to": "cdn", "text": "The CDN fetches it from storage once."},
+      {"from": "cdn", "to": "viewer", "text": "The viewer gets it with a small delay, and it stays cached for the next one."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Adaptive streaming", "body": "Each video is encoded at several qualities and cut into segments of a few seconds. A master playlist lists the qualities, and each quality has its own list of segments. The player downloads one segment at a time and picks the next quality from how fast the last ones arrived. It is all plain HTTP files, so any CDN can cache it. HLS and DASH both work this way."},
+    {"title": "Converting in parallel", "body": "A two-hour film takes many hours to encode on one machine. Cut it into chunks at points where the picture is stored in full, called keyframes, so each chunk can be decoded alone. Encode all chunks at the same time and list them in order in the playlist."},
+    {"title": "Not every video is worth the same work", "body": "A few videos get most of the views. Encode every upload quickly in a common format. Once a video gets popular, spend more computing time on a format that compresses better, because the bandwidth saved now pays for it."},
+    {"title": "Filling the CDN", "body": "For a planned release, copy the files to the edge ahead of time during quiet hours. For user uploads you cannot guess which will be popular, so fill the cache on the first request."}
+  ],
+  "tradeoffs": [
+    {"choice": "Upload straight to storage", "instead": "Upload through the API", "because": "API servers never carry gigabytes, and storage already supports resuming by part."},
+    {"choice": "Convert ahead of time", "instead": "Convert on demand", "because": "Playback starts fast for everyone, at the cost of storing copies few people watch."},
+    {"choice": "Small segments", "instead": "One large file per quality", "because": "The player can change quality mid-video, and CDNs cache only the parts people watch."}
+  ],
+  "terms": [
+    {"term": "Transcoding", "meaning": "Converting a video to another format, size, or quality."},
+    {"term": "Bitrate", "meaning": "How many bits one second of video uses. Higher looks better and needs a faster connection."},
+    {"term": "Segment", "meaning": "A few seconds of video stored as its own file."},
+    {"term": "Keyframe", "meaning": "A frame stored in full, so decoding can start there."}
+  ],
+  "practice": {
+    "prompt": "Design a video site that takes in 100,000 uploads a day and has 5 million people watching at peak. Uploads must survive bad connections, and playback must adapt to each viewer's network without stopping.",
+    "hints": ["Should a 1 GB file pass through your API servers?", "One machine takes hours to convert a film. What could be done at the same time?", "Who knows best how fast a viewer's connection is right now?", "25 Tbps cannot leave one building. Where should the bytes come from?"],
+    "distractors": [
+      {"id": "x-ws", "kind": "websocket", "label": "WebSocket video feed", "whyNot": "On-demand video is plain files over HTTP, which CDNs can cache. An open socket cannot be cached."},
+      {"id": "x-blob", "kind": "nosql-db", "label": "Video files in a database", "whyNot": "Databases handle small records. Files of many megabytes belong in object storage."},
+      {"id": "x-cache", "kind": "cache", "label": "In-memory video cache", "whyNot": "At 90 TB of new files a day, memory is the wrong place. The CDN caches segments, and it does so closer to viewers."}
+    ],
+    "optionalNodes": [],
+    "acceptedEdges": [
+      {"from": "api", "to": "orch", "note": "Fine if the client reports that the upload is complete and the API starts the work."},
+      {"from": "api", "to": "raw", "note": "Fine. The API signs upload URLs and can check the file."},
+      {"from": "workers", "to": "orch", "note": "Fine if workers report results directly."},
+      {"from": "orch", "to": "encoded", "note": "Fine. The manager may write the final playlist itself."},
+      {"from": "orch", "to": "workers", "note": "Fine if the manager starts workers directly."},
+      {"from": "api", "to": "tasks", "note": "Fine if a simple design skips the workflow manager."}
+    ]
+  },
+  "sources": [
+    {"title": "RFC 8216: HTTP Live Streaming", "url": "https://www.rfc-editor.org/rfc/rfc8216.html"},
+    {"title": "Netflix: Rebuilding the video processing pipeline with microservices (syndicated copy)", "url": "https://noise.getoto.net/2024/01/11/rebuilding-netflix-video-processing-pipeline-with-microservices/"},
+    {"title": "Netflix Open Connect overview", "url": "https://openconnect.netflix.com/Open-Connect-Overview.pdf"},
+    {"title": "AWS: Uploading large objects with multipart upload", "url": "https://aws.amazon.com/blogs/compute/uploading-large-objects-to-amazon-s3-using-multipart-upload-and-transfer-acceleration"}
+  ]
+}

@@ -1,0 +1,123 @@
+{
+  "id": "web-crawler",
+  "title": "Web crawler",
+  "track": "software",
+  "difficulty": "medium",
+  "summary": "Download a billion web pages a month, politely, without fetching the same page twice or getting stuck.",
+  "requirements": {
+    "functional": ["Start from a list of sites and follow links", "Save the content of each page", "Respect each site's robots.txt", "Visit changed pages again"],
+    "nonFunctional": ["Never overload a site: about one request per second per host", "Keep going when sites are slow, broken, or hostile", "Stop and restart without losing progress"]
+  },
+  "estimates": [
+    {"label": "Fetch rate", "value": "about 385 per second", "how": "1B pages a month / 2.6M seconds"},
+    {"label": "Bandwidth", "value": "about 1.5 Gbps", "how": "385 pages x 500 KB = 193 MB per second x 8"},
+    {"label": "Storage", "value": "about 100 TB a month", "how": "1B pages x 100 KB compressed"},
+    {"label": "Open downloads", "value": "about 770 at once", "how": "385 per second x 2 seconds each. Fetching is mostly waiting."},
+    {"label": "Seen-URL filter", "value": "about 12.5 GB", "how": "10B URLs x 10 bits, for about 1% false matches"}
+  ],
+  "api": [
+    {"method": "POST", "path": "/seeds", "does": "Adds starting URLs"},
+    {"method": "GET", "path": "/hosts/{host}", "does": "Shows crawl status and errors for one site"},
+    {"method": "POST", "path": "/hosts/{host}/block", "does": "Stops crawling a site at its owner's request"}
+  ],
+  "dataModel": [
+    {"name": "frontier", "fields": ["host (queue)", "url", "priority", "not_before"], "note": "URLs waiting to be fetched, grouped by host. It is mostly on disk because it can hold billions."},
+    {"name": "seen", "fields": ["url_hash (key)", "last_fetched", "content_hash", "change_rate"], "note": "Decides if a URL is new, and when to visit it again."},
+    {"name": "pages", "fields": ["/{date}/{url_hash}"], "note": "Compressed files in object storage, many pages per file."}
+  ],
+  "nodes": [
+    {"id": "operator", "kind": "client", "label": "Operator", "col": 0, "row": 1, "what": "Adds starting sites and blocks ones that ask to be left alone.", "why": "A crawler needs somewhere to start and someone who is responsible for it.", "fails": "The crawl continues with what it already has.", "alternatives": [{"name": "Sitemaps", "tradeoff": "Sites list their own pages, which finds more, but only for sites that publish one."}]},
+    {"id": "frontier", "kind": "queue", "label": "URL frontier", "col": 1, "row": 1, "what": "Holds every URL waiting to be fetched, in one queue per host.", "why": "It turns an endless set of links into an orderly to-do list.", "fails": "It is saved to disk, so a restart picks up where it left off. Without that, the crawl starts over.", "alternatives": [{"name": "One first-in, first-out queue", "tradeoff": "Simple, but a page with 1,000 links to one site sends 1,000 requests to it in a row."}]},
+    {"id": "sched", "kind": "scheduler", "label": "Host scheduler", "col": 2, "row": 1, "what": "Picks the next host whose waiting time is over and hands one of its URLs to a fetcher.", "why": "It keeps fetchers busy while no single host gets more than about one request per second.", "fails": "Each scheduler owns a set of hosts. If one dies, its hosts move to another, which must wait before the first request.", "alternatives": [{"name": "Each fetcher sleeps between requests", "tradeoff": "Works with a fixed host per fetcher, but most fetchers sit idle."}]},
+    {"id": "robots", "kind": "cache", "label": "robots.txt cache", "col": 2, "row": 0, "what": "Keeps each site's crawling rules for up to a day.", "why": "The rules must be checked before every fetch, and fetching them each time doubles the traffic.", "fails": "Rules are fetched again. If a site's robots.txt returns a server error, treat the whole site as off limits for now.", "alternatives": [{"name": "Check it once per site, forever", "tradeoff": "Fewer requests, but you would miss a rule the owner added later."}]},
+    {"id": "fetchers", "kind": "worker", "label": "Fetchers", "col": 3, "row": 1, "what": "Downloads pages over many connections at once, with limits on time, size, and redirects.", "why": "Most of the time is spent waiting on slow sites, so one machine can handle hundreds of downloads.", "fails": "The URL goes back to the queue after a timeout. Failing hosts are tried less and less often.", "alternatives": [{"name": "Headless browser", "tradeoff": "Sees pages that build themselves with JavaScript, but needs many times the CPU and memory. Use it only where needed."}]},
+    {"id": "dns", "kind": "dns", "label": "DNS cache", "col": 3, "row": 0, "what": "Turns host names into addresses and remembers the answers.", "why": "Every new host needs a lookup, and slow lookups would hold up fetchers.", "fails": "Use the last known address for a while, then skip the host and try later.", "alternatives": [{"name": "Public DNS on every request", "tradeoff": "Nothing to run, but slow, and you will hit its rate limits."}]},
+    {"id": "web", "kind": "external", "label": "Websites", "col": 4, "row": 1, "what": "The sites being crawled. They can be slow, broken, or set up to trap crawlers.", "why": "This is the content you want, on servers you do not control.", "fails": "Expect it constantly. Time out, retry later, and never let one site block the rest.", "alternatives": [{"name": "Common Crawl dataset", "tradeoff": "Free pages someone already crawled, but weeks old and not your choice of sites."}]},
+    {"id": "pages", "kind": "object-storage", "label": "Page storage", "col": 4, "row": 2, "what": "Stores the raw content of every page, compressed.", "why": "It is cheap for 100 TB a month, and you can parse everything again when the parser improves.", "fails": "Fetchers pause. Fetching pages you cannot save wastes the sites' bandwidth.", "alternatives": [{"name": "Store only extracted text", "tradeoff": "Much smaller, but a parser bug means crawling again."}]},
+    {"id": "parseq", "kind": "queue", "label": "Parse queue", "col": 3, "row": 2, "what": "Lists pages that were saved and are waiting to be parsed.", "why": "Fetching waits on the network and parsing uses CPU, so they scale separately.", "fails": "Fetching continues. Pages are safe in storage and can be listed again.", "alternatives": [{"name": "Parse inside the fetcher", "tradeoff": "Fewer parts, but one huge page can hold up hundreds of downloads."}]},
+    {"id": "parser", "kind": "worker", "label": "Parsers", "col": 3, "row": 3, "what": "Extracts links and text, and compares the text with pages already seen.", "why": "Links are how the crawler finds new pages.", "fails": "The page is parsed by another worker. Pages that crash the parser every time are set aside.", "alternatives": [{"name": "Regular expressions for links", "tradeoff": "Fast, but breaks on real-world HTML."}]},
+    {"id": "filter", "kind": "service", "label": "URL filter", "col": 2, "row": 3, "what": "Cleans up each link, drops unwanted ones, and passes on only URLs that are new or due for a revisit.", "why": "Most links on a page have been seen before. Without this, the crawl never ends.", "fails": "New links wait. The frontier has enough work for hours.", "alternatives": [{"name": "Filter when fetching", "tradeoff": "Simpler, but the frontier fills up with repeats."}]},
+    {"id": "seen", "kind": "nosql-db", "label": "Seen URLs", "col": 1, "row": 3, "what": "Remembers every URL ever found and when it was last fetched. A small in-memory filter answers most checks.", "why": "With billions of URLs, the check must be fast and by key.", "fails": "Pause adding new URLs. Guessing would cause a flood of repeats.", "alternatives": [{"name": "Bloom filter only", "tradeoff": "Tiny and fast, but it sometimes says a new URL was seen, and it cannot store dates."}]}
+  ],
+  "edges": [
+    {"from": "operator", "to": "frontier", "label": "starting URLs"},
+    {"from": "frontier", "to": "sched", "label": "URLs per host"},
+    {"from": "sched", "to": "robots", "label": "allowed?"},
+    {"from": "sched", "to": "fetchers", "label": "one URL"},
+    {"from": "fetchers", "to": "dns", "label": "find address"},
+    {"from": "fetchers", "to": "web", "label": "GET page"},
+    {"from": "fetchers", "to": "pages", "label": "save content"},
+    {"from": "fetchers", "to": "parseq", "label": "page saved"},
+    {"from": "parseq", "to": "parser", "label": "next page"},
+    {"from": "parser", "to": "pages", "label": "read content"},
+    {"from": "parser", "to": "filter", "label": "links found"},
+    {"from": "filter", "to": "seen", "label": "new or due?"},
+    {"from": "filter", "to": "frontier", "label": "add URLs"}
+  ],
+  "flows": [
+    {"id": "fetch", "title": "Fetch one page", "steps": [
+      {"from": "frontier", "to": "sched", "text": "The scheduler sees a host whose waiting time is over."},
+      {"from": "sched", "to": "robots", "text": "It checks that this path is allowed."},
+      {"from": "sched", "to": "fetchers", "text": "It hands the URL to a free fetcher."},
+      {"from": "fetchers", "to": "dns", "text": "The fetcher gets the site's address, usually from the cache."},
+      {"from": "fetchers", "to": "web", "text": "It asks for the page, with a time and size limit."},
+      {"from": "web", "to": "fetchers", "text": "The page arrives."},
+      {"from": "fetchers", "to": "pages", "text": "It saves the compressed page."},
+      {"from": "fetchers", "to": "parseq", "text": "It announces that the page is ready."}
+    ]},
+    {"id": "links", "title": "Find new links", "steps": [
+      {"from": "parseq", "to": "parser", "text": "A parser takes the next page."},
+      {"from": "parser", "to": "pages", "text": "It reads the saved content."},
+      {"from": "parser", "to": "filter", "text": "It sends on the 80 links it found."},
+      {"from": "filter", "to": "seen", "text": "Each cleaned-up URL is checked. 74 were seen before."},
+      {"from": "filter", "to": "frontier", "text": "The 6 new ones join the queues for their hosts."}
+    ]},
+    {"id": "seed", "title": "Start a crawl", "steps": [
+      {"from": "operator", "to": "frontier", "text": "The operator adds a few thousand well-linked sites."},
+      {"from": "frontier", "to": "sched", "text": "Hosts are handed out in turn, so all of them start at once."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Being polite and still fast", "body": "The limit is per host, so speed comes from working on many hosts at once. At one request per second per host, 385 pages a second needs at least 385 different hosts active at any moment. The scheduler keeps a list of hosts sorted by when each may be visited next, and always takes the first."},
+    {"title": "Same page, different address", "body": "Links to one page can differ by capital letters in the host name, a #section, or tracking parameters. Clean them into one form before checking. Different URLs can still have the same content, so also compare a hash of the text and skip copies."},
+    {"title": "Traps", "body": "A calendar with a next month link goes on forever. Some sites build endless pages by accident or on purpose. Limit how deep you go, how long URLs may be, and how many pages you take from each host."},
+    {"title": "When to come back", "body": "A news front page changes hourly, and an old article never does. Start with a guess, then look at whether the page changed since last time. If it did, come back sooner. If not, wait longer. A request that says only if changed since saves bandwidth."}
+  ],
+  "tradeoffs": [
+    {"choice": "One queue per host", "instead": "One shared queue", "because": "It is the easiest way to stay polite while keeping all fetchers busy."},
+    {"choice": "Save pages, then parse", "instead": "Parse while fetching", "because": "You can fix the parser and run it again without another crawl."},
+    {"choice": "Exact store plus a small filter", "instead": "Only a Bloom filter", "because": "You need dates for revisits, and the filter still saves most lookups."}
+  ],
+  "terms": [
+    {"term": "Frontier", "meaning": "The set of URLs found but not fetched yet."},
+    {"term": "robots.txt", "meaning": "A file where a site says what crawlers may visit."},
+    {"term": "Bloom filter", "meaning": "A small structure that says definitely new or probably seen."},
+    {"term": "Headless browser", "meaning": "A browser with no window, controlled by a program."}
+  ],
+  "practice": {
+    "prompt": "Design a crawler that downloads a billion pages a month. It must never send a site more than about one request a second, never fetch the same page twice by accident, and survive restarts.",
+    "hints": ["If a page has 1,000 links to one site, what stops you from hitting it 1,000 times in a row?", "Most links on a page are not new. How do you check quickly against billions?", "Fetching waits on networks and parsing uses CPU. Should one worker do both?"],
+    "distractors": [
+      {"id": "x-lb", "kind": "load-balancer", "label": "Load balancer", "whyNot": "Nobody sends requests to a crawler. It pulls its own work from a queue."},
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN", "whyNot": "A CDN speeds up content you serve. Here you are the visitor."},
+      {"id": "x-llm", "kind": "llm", "label": "Language model", "whyNot": "Reading links from HTML is an exact task that a parser does faster and for almost nothing."},
+      {"id": "x-sql", "kind": "sql-db", "label": "Pages in a SQL database", "whyNot": "100 TB of page content a month belongs in cheap file storage."}
+    ],
+    "optionalNodes": ["parseq"],
+    "acceptedEdges": [
+      {"from": "fetchers", "to": "robots", "note": "Fine if fetchers check the rules themselves."},
+      {"from": "robots", "to": "web", "note": "Fine. The rules come from the sites."},
+      {"from": "sched", "to": "seen", "note": "Fine for scheduling repeat visits."},
+      {"from": "fetchers", "to": "seen", "note": "Fine for recording when a page was fetched."},
+      {"from": "fetchers", "to": "parser", "note": "Fine without a queue between them."},
+      {"from": "pages", "to": "parseq", "note": "Fine if storage announces new files."},
+      {"from": "operator", "to": "filter", "note": "Fine if starting URLs go through the same filter."},
+      {"from": "fetchers", "to": "frontier", "note": "Fine for putting failed URLs back."}
+    ]
+  },
+  "sources": [
+    {"title": "Mercator: A scalable, extensible web crawler (Heydon and Najork)", "url": "https://webpages.charlotte.edu/sakella/courses/cloud09/papers/Mercator.pdf"},
+    {"title": "Stanford IR book: The URL frontier", "url": "https://nlp.stanford.edu/IR-book/html/htmledition/the-url-frontier-1.html"},
+    {"title": "RFC 9309: Robots Exclusion Protocol", "url": "https://www.rfc-editor.org/info/rfc9309"}
+  ]
+}

@@ -1,0 +1,121 @@
+{
+  "id": "ride-sharing",
+  "title": "Ride sharing",
+  "track": "software",
+  "difficulty": "hard",
+  "summary": "Match riders with nearby drivers in seconds, while a million cars keep moving.",
+  "requirements": {
+    "functional": ["Drivers share their location while online", "A rider requests a trip and gets a price and a driver", "Rider and driver see each other move on a map", "A trip moves through clear states: requested, matched, started, finished"],
+    "nonFunctional": ["A rider gets a driver within a few seconds", "A driver is never assigned two trips at once", "Trips are never lost, but a missed location update is fine"]
+  },
+  "estimates": [
+    {"label": "Location updates", "value": "250,000 per second", "how": "1M online drivers / one update every 4 seconds"},
+    {"label": "New trips", "value": "about 230 per second", "how": "20M trips a day / 86,400 seconds"},
+    {"label": "Live locations", "value": "about 100 MB", "how": "1M drivers x 100 bytes. It fits in memory on one machine."},
+    {"label": "Location history", "value": "about 1 TB a day", "how": "250,000 x 50 bytes = 12.5 MB per second x 86,400 seconds"}
+  ],
+  "api": [
+    {"method": "POST", "path": "/trips", "does": "Requests a trip at a quoted price"},
+    {"method": "GET", "path": "/quotes?from=..&to=..", "does": "Returns a price that is held for a few minutes"},
+    {"method": "POST", "path": "/trips/{id}/accept", "does": "The driver accepts an offer"},
+    {"method": "WS", "path": "location {lat, lng, time}", "does": "The driver's phone sends its position every 4 seconds"}
+  ],
+  "dataModel": [
+    {"name": "trips", "fields": ["trip_id (key)", "rider_id", "driver_id", "status", "price", "version"], "note": "The status only moves forward. The version number stops two updates from overwriting each other."},
+    {"name": "driver_state", "fields": ["driver_id (key)", "status: free, offered, busy", "offer_expires_at"], "note": "A driver holds one offer at a time. This row is what prevents double booking."},
+    {"name": "live_location", "fields": ["map cell (key)", "driver_id", "lat, lng", "updated_at"], "note": "Memory only. An entry older than about 30 seconds is ignored."}
+  ],
+  "nodes": [
+    {"id": "rider", "kind": "client", "label": "Rider's phone", "col": 0, "row": 1, "what": "Asks for a quote, requests a trip, and shows the car on a map.", "why": "It starts every trip.", "fails": "If it loses signal, the trip carries on. The app reloads the trip when it reconnects.", "alternatives": [{"name": "Phone booking through an operator", "tradeoff": "Reaches people without the app, but needs staff."}]},
+    {"id": "driver", "kind": "client", "label": "Driver's phone", "col": 0, "row": 3, "what": "Sends its location every few seconds and shows trip offers.", "why": "It is the only source of where cars really are.", "fails": "Its location goes stale in about 30 seconds and it stops getting offers. During a trip, the app stores points and sends them later.", "alternatives": [{"name": "GPS unit in the car", "tradeoff": "More reliable signal, but costs money and cannot show offers."}]},
+    {"id": "gateway", "kind": "websocket", "label": "Connection gateway", "col": 1, "row": 2, "what": "Keeps an open connection to every active phone and carries locations, offers, and trip updates.", "why": "Offers expire in seconds, so the server must be able to push to a phone at once.", "fails": "Phones reconnect to another gateway and reload their current trip.", "alternatives": [{"name": "Polling", "tradeoff": "Simpler servers, but it drains batteries and offers arrive late."}]},
+    {"id": "pricing", "kind": "service", "label": "Pricing service", "col": 2, "row": 0, "what": "Works out a price from distance, time, and how busy the area is.", "why": "Raising prices where demand is high brings more drivers there.", "fails": "Fall back to the standard rate with no surge.", "alternatives": [{"name": "Fixed rates per mile", "tradeoff": "Easy to explain, but there are no spare cars at busy times."}]},
+    {"id": "trips", "kind": "service", "label": "Trip service", "col": 2, "row": 1, "what": "Owns the life of a trip. It asks for a match, offers it to the driver, and records every change.", "why": "One service decides what state a trip is in, so nobody has to guess.", "fails": "Its state is in the database, so another copy continues the trip.", "alternatives": [{"name": "A workflow engine", "tradeoff": "Handles timers and retries for you, with another system to learn and run."}]},
+    {"id": "tripdb", "kind": "sql-db", "label": "Trip database", "col": 3, "row": 0, "what": "Stores trips and each driver's current status.", "why": "Assigning a driver changes a trip and a driver together, which needs a transaction.", "fails": "A replica is promoted within seconds. New trips wait, and trips in progress continue on the phones.", "alternatives": [{"name": "Distributed SQL", "tradeoff": "Scales writes across regions, with higher latency per transaction."}, {"name": "Key-value store with conditional writes", "tradeoff": "Scales easily, but you give up multi-row SQL transactions and ad hoc queries."}]},
+    {"id": "matching", "kind": "service", "label": "Matching service", "col": 3, "row": 1, "what": "Finds free drivers near the pickup, estimates arrival times, and picks the best one.", "why": "The closest car in a straight line may be across a river.", "fails": "The rider waits a little longer while another copy retries.", "alternatives": [{"name": "Match in batches every few seconds", "tradeoff": "Finds better pairs across many riders, at the cost of a short wait."}]},
+    {"id": "eta", "kind": "service", "label": "Arrival time service", "col": 4, "row": 1, "what": "Estimates driving time over real roads and traffic.", "why": "Riders care about minutes, not miles.", "fails": "Matching uses straight-line distance and a typical speed. Matches get a bit worse.", "alternatives": [{"name": "Third-party maps API", "tradeoff": "No map data to maintain, but you pay for every lookup."}]},
+    {"id": "locations", "kind": "service", "label": "Location service", "col": 2, "row": 3, "what": "Takes in 250,000 updates a second, drops bad points, and updates the live map.", "why": "This traffic is about 1,000 times the trip traffic, so it scales separately.", "fails": "Drop updates instead of queueing them. The next one comes in 4 seconds and is more useful than a late one.", "alternatives": [{"name": "Write locations to the trip database", "tradeoff": "One less store, but 250,000 updates a second would crush it."}]},
+    {"id": "geo", "kind": "cache", "label": "Live driver map", "col": 3, "row": 3, "what": "Keeps the latest position of each driver in memory, grouped by map cell.", "why": "Finding nearby drivers means reading one cell and its neighbors, not checking a million cars.", "fails": "It refills itself from fresh updates within seconds. Until then, matching finds fewer drivers.", "alternatives": [{"name": "Database with a spatial index", "tradeoff": "Richer queries, but each move is a disk write and an index update."}, {"name": "Quadtree in memory", "tradeoff": "Cells adapt to how crowded an area is, but it is harder to split across machines."}]},
+    {"id": "history", "kind": "stream", "label": "Location history", "col": 3, "row": 4, "what": "Keeps past positions for receipts, disputes, and better arrival estimates.", "why": "The live map forgets everything, and some jobs need the full route.", "fails": "History has gaps. Live matching is unaffected.", "alternatives": [{"name": "Store only a sample", "tradeoff": "Much cheaper, but routes on receipts look rough."}]}
+  ],
+  "edges": [
+    {"from": "rider", "to": "gateway", "label": "request, updates"},
+    {"from": "driver", "to": "gateway", "label": "location, accept"},
+    {"from": "gateway", "to": "trips", "label": "trip actions"},
+    {"from": "gateway", "to": "locations", "label": "positions"},
+    {"from": "trips", "to": "pricing", "label": "get price"},
+    {"from": "trips", "to": "tripdb", "label": "save state"},
+    {"from": "trips", "to": "matching", "label": "find a driver"},
+    {"from": "matching", "to": "eta", "label": "driving times"},
+    {"from": "matching", "to": "geo", "label": "who is nearby"},
+    {"from": "locations", "to": "geo", "label": "update position"},
+    {"from": "locations", "to": "history", "label": "append"}
+  ],
+  "flows": [
+    {"id": "request", "title": "Request a trip", "steps": [
+      {"from": "rider", "to": "gateway", "text": "The rider accepts a quote and requests the trip."},
+      {"from": "gateway", "to": "trips", "text": "The request reaches the trip service."},
+      {"from": "trips", "to": "pricing", "text": "It confirms the quoted price is still valid."},
+      {"from": "trips", "to": "tripdb", "text": "It saves the trip as requested."},
+      {"from": "trips", "to": "matching", "text": "It asks for a driver."},
+      {"from": "matching", "to": "geo", "text": "It reads free drivers from the pickup's map cell and the cells around it."},
+      {"from": "matching", "to": "eta", "text": "It gets driving times for the best 10 or so."},
+      {"from": "matching", "to": "trips", "text": "It returns the best driver."},
+      {"from": "trips", "to": "tripdb", "text": "One transaction marks the driver as offered, but only if they are still free."},
+      {"from": "trips", "to": "gateway", "text": "It sends the offer."},
+      {"from": "gateway", "to": "driver", "text": "The driver has 10 seconds to answer."}
+    ]},
+    {"id": "accept", "title": "The driver accepts", "steps": [
+      {"from": "driver", "to": "gateway", "text": "The driver taps accept."},
+      {"from": "gateway", "to": "trips", "text": "The answer reaches the trip service."},
+      {"from": "trips", "to": "tripdb", "text": "One transaction sets the trip to matched and the driver to busy, if the offer has not expired."},
+      {"from": "trips", "to": "gateway", "text": "Both phones need to know."},
+      {"from": "gateway", "to": "rider", "text": "The rider sees the car, the plate, and the arrival time."},
+      {"from": "gateway", "to": "driver", "text": "The driver sees the pickup point."}
+    ]},
+    {"id": "move", "title": "A driver moves", "steps": [
+      {"from": "driver", "to": "gateway", "text": "The phone sends its position every 4 seconds."},
+      {"from": "gateway", "to": "locations", "text": "The gateway passes it on without waiting for an answer."},
+      {"from": "locations", "to": "geo", "text": "The driver's entry is updated, and moved if they entered a new cell."},
+      {"from": "locations", "to": "history", "text": "The point is added to the history in the background."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Finding nearby drivers", "body": "Comparing the rider with a million drivers is too slow. Divide the map into cells and give each an ID. A driver's position becomes one cell ID, so nearby means this cell and its neighbors. Always include the neighbors, because the nearest car may be just over the border. Uber's H3 uses hexagons because all six neighbors are the same distance away."},
+    {"title": "Never book a driver twice", "body": "Two riders can be matched to the same driver at the same moment. The live map cannot prevent this, because it is always a little out of date. The database decides: mark this driver as offered only if the status is still free. One update succeeds, and the other trip looks for a new driver."},
+    {"title": "Offers that go unanswered", "body": "Each offer has an expiry time in the database. If the driver does not answer, the trip service moves on to the next one. An accept that arrives late fails the check, and the driver is told the trip is gone."},
+    {"title": "Split by city", "body": "Riders and drivers in Paris never match with ones in Tokyo. Splitting the live map and matching by region keeps each part small, and a failure in one city does not affect the others."}
+  ],
+  "tradeoffs": [
+    {"choice": "Live locations in memory", "instead": "Live locations in a database", "because": "They are replaced every 4 seconds, so losing them costs almost nothing."},
+    {"choice": "Offer to one driver at a time", "instead": "Offer to many at once", "because": "Drivers do not race each other or get told they were too slow. It takes longer if the first one declines."},
+    {"choice": "SQL for trips", "instead": "NoSQL for trips", "because": "At 230 trips a second it easily fits, and transactions prevent double booking."}
+  ],
+  "terms": [
+    {"term": "Map cell", "meaning": "A small area of the map with its own ID, used to group nearby things."},
+    {"term": "Surge pricing", "meaning": "Raising the price where there are more riders than drivers."},
+    {"term": "ETA", "meaning": "Estimated time of arrival."}
+  ],
+  "practice": {
+    "prompt": "Design a ride service with 1 million online drivers who each report their position every 4 seconds. A rider should be matched with a good nearby driver within seconds, and no driver may ever get two trips at once.",
+    "hints": ["One kind of data changes 250,000 times a second and can be lost. Another changes rarely and must be correct. Should they share a store?", "How do you find nearby cars without checking them all?", "Two riders are matched to the same driver at the same moment. Who decides?"],
+    "distractors": [
+      {"id": "x-search", "kind": "search-index", "label": "Text search index", "whyNot": "Drivers are found by position, not by words, and they move every few seconds."},
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN for driver positions", "whyNot": "Positions change every 4 seconds and differ for each rider, so cached copies are already wrong."},
+      {"id": "x-batch", "kind": "scheduler", "label": "Nightly matching job", "whyNot": "Riders are waiting right now. Matching must run on each request, or every few seconds at most."}
+    ],
+    "optionalNodes": ["history", "pricing", "eta"],
+    "acceptedEdges": [
+      {"from": "matching", "to": "tripdb", "note": "Fine if matching reserves the driver itself."},
+      {"from": "locations", "to": "trips", "note": "Fine for sending the car's position to the rider during a trip."},
+      {"from": "pricing", "to": "geo", "note": "Fine. Surge needs to know how many cars are nearby."},
+      {"from": "eta", "to": "history", "note": "Fine. Past trips improve the estimates."},
+      {"from": "pricing", "to": "eta", "note": "Fine if the price uses the estimated trip time."},
+      {"from": "trips", "to": "eta", "note": "Fine for showing the arrival time during a trip."}
+    ]
+  },
+  "sources": [
+    {"title": "Uber: H3, a hexagonal hierarchical spatial index", "url": "https://www.uber.com/en/blog/h3/"},
+    {"title": "Uber: Real-time push platform", "url": "https://www.uber.com/en/blog/real-time-push-platform/"}
+  ]
+}

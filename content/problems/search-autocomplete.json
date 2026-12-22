@@ -1,0 +1,119 @@
+{
+  "id": "search-autocomplete",
+  "title": "Search autocomplete",
+  "track": "software",
+  "difficulty": "medium",
+  "summary": "Suggest popular searches while someone types, fast enough to keep up with each keystroke.",
+  "requirements": {
+    "functional": ["Show up to 10 suggestions for the letters typed so far", "Order them by how popular they are", "Pick up a sudden trend within minutes", "Never suggest blocked terms"],
+    "nonFunctional": ["Suggestions appear in under 100 ms, including the network", "It is fine for ordinary rankings to be a day old", "If suggestions fail, search itself still works"]
+  },
+  "estimates": [
+    {"label": "Searches", "value": "about 58,000 per second", "how": "5B a day / 86,400 seconds"},
+    {"label": "Suggestion requests", "value": "about 290,000 per second", "how": "58,000 x 5 requests per search, after skipping very fast keystrokes"},
+    {"label": "Requests past the CDN", "value": "about 116,000 per second", "how": "If the edge answers 60%, 40% of 290,000 are left"},
+    {"label": "Index size", "value": "about 20 GB", "how": "200M prefixes x (20 bytes of text + 10 suggestion IDs x 8 bytes)"}
+  ],
+  "api": [
+    {"method": "GET", "path": "/suggest?q={prefix}&lang={lang}", "does": "Returns up to 10 suggestions. Can be cached for a few minutes."},
+    {"method": "GET", "path": "/search?q={query}", "does": "Runs the full search"}
+  ],
+  "dataModel": [
+    {"name": "prefix_index", "fields": ["prefix + language (key)", "top 10 phrase IDs, already sorted"], "note": "Built ahead of time. A lookup does no sorting."},
+    {"name": "phrase_counts", "fields": ["phrase", "day", "searches"], "note": "Daily totals. Phrases searched by only a few people are dropped, since they can contain private details."},
+    {"name": "blocked_terms", "fields": ["term", "reason", "added_at"], "note": "Checked on every response, so a new entry works at once."}
+  ],
+  "nodes": [
+    {"id": "box", "kind": "client", "label": "Search box", "col": 0, "row": 1, "what": "Waits about 50 ms after a keystroke, asks for suggestions, and ignores answers that arrive late.", "why": "The cheapest request is the one the browser never sends.", "fails": "No suggestions appear. The user can still type and press enter.", "alternatives": [{"name": "Ask on every keystroke", "tradeoff": "Feels slightly quicker, with many more requests."}]},
+    {"id": "edge", "kind": "cdn", "label": "CDN", "col": 1, "row": 1, "what": "Caches answers for short, common prefixes close to users.", "why": "Everyone who types 'wea' gets the same answer, and distance takes up most of the 100 ms.", "fails": "Requests go to the suggestion service, which must have room for the extra load.", "alternatives": [{"name": "Cache only in the browser", "tradeoff": "Free, but it helps only when the same person types the same thing."}]},
+    {"id": "suggest", "kind": "service", "label": "Suggestion service", "col": 2, "row": 1, "what": "Looks up the prefix, mixes in trending phrases, removes blocked ones, and answers.", "why": "It keeps the request path to a few lookups in memory.", "fails": "Other copies take over. If all fail, the search box simply shows nothing.", "alternatives": [{"name": "Put it inside the search service", "tradeoff": "One less service, but suggestions get about five times the traffic of searches."}]},
+    {"id": "blocked", "kind": "cache", "label": "Blocked terms", "col": 2, "row": 0, "what": "Holds terms that must never be suggested, in memory.", "why": "The index is rebuilt daily, and a harmful suggestion cannot stay up that long.", "fails": "Use the last copy in memory. If there is none, return nothing.", "alternatives": [{"name": "Remove them when building the index", "tradeoff": "No extra check, but a fix takes up to a day."}]},
+    {"id": "index", "kind": "search-index", "label": "Prefix index", "col": 3, "row": 1, "what": "Maps each prefix to its best 10 phrases, in memory, split by prefix across machines.", "why": "The sorting was done ahead of time, so a request is one lookup.", "fails": "A replica of that part answers. Each one can reload its file from storage in minutes.", "alternatives": [{"name": "Trie that ranks on request", "tradeoff": "Uses less memory, but short prefixes have millions of phrases under them."}, {"name": "Search engine with prefix support", "tradeoff": "Less to build, and it can match words in the middle. Each lookup costs more."}]},
+    {"id": "trending", "kind": "cache", "label": "Trending phrases", "col": 3, "row": 2, "what": "Holds phrases that are rising fast right now, for the last hour.", "why": "Breaking news cannot wait for the daily build.", "fails": "Suggestions come from the daily index alone. They are less current but still useful.", "alternatives": [{"name": "Rebuild the whole index every few minutes", "tradeoff": "One source of truth, but a lot of repeated work."}]},
+    {"id": "search", "kind": "service", "label": "Search service", "col": 1, "row": 3, "what": "Runs the actual search and logs what was searched.", "why": "Finished searches, not half-typed prefixes, show what people really wanted.", "fails": "Searches fail, which is a bigger problem than suggestions.", "alternatives": [{"name": "Log from the browser", "tradeoff": "Also shows which suggestion was clicked, but is easy to fake."}]},
+    {"id": "log", "kind": "stream", "label": "Search log", "col": 2, "row": 3, "what": "Carries every search to the counting jobs.", "why": "Counting must not slow down searching.", "fails": "Trends and counts fall behind. Suggestions keep working from the last build.", "alternatives": [{"name": "Hourly log files", "tradeoff": "Cheaper, but trends would show up hours late."}]},
+    {"id": "agg", "kind": "worker", "label": "Counting job", "col": 3, "row": 3, "what": "Counts searches per phrase in short windows, and ignores many repeats from one person.", "why": "Raw logs are far too big to rank from directly.", "fails": "It restarts from its last saved position in the stream.", "alternatives": [{"name": "Count a random sample", "tradeoff": "Much cheaper and still accurate for popular phrases, but it misses rare ones."}]},
+    {"id": "counts", "kind": "nosql-db", "label": "Phrase counts", "col": 4, "row": 3, "what": "Stores totals per phrase and day.", "why": "The builder needs weeks of history, with recent days counting more.", "fails": "The next build waits. The current index stays in use.", "alternatives": [{"name": "Files in a data lake", "tradeoff": "Cheaper for a job that reads everything once a day."}]},
+    {"id": "builder", "kind": "scheduler", "label": "Index builder", "col": 5, "row": 2, "what": "Once a day, picks the top 10 phrases for every prefix and writes a new index file.", "why": "Doing the heavy work once is what makes each request cheap.", "fails": "Yesterday's index stays live. Alert if it is more than two days old.", "alternatives": [{"name": "Update the index on every search", "tradeoff": "Always fresh, but writes compete with reads on every node."}]},
+    {"id": "snap", "kind": "object-storage", "label": "Index files", "col": 4, "row": 1, "what": "Keeps each day's finished index.", "why": "New machines load it at startup, and a bad build can be rolled back.", "fails": "Running machines are fine, since the index is in memory. New ones cannot start.", "alternatives": [{"name": "Copy straight to the machines", "tradeoff": "One less store, but no history to go back to."}]}
+  ],
+  "edges": [
+    {"from": "box", "to": "edge", "label": "prefix"},
+    {"from": "edge", "to": "suggest", "label": "on cache miss"},
+    {"from": "suggest", "to": "blocked", "label": "allowed?"},
+    {"from": "suggest", "to": "index", "label": "top 10"},
+    {"from": "suggest", "to": "trending", "label": "rising phrases"},
+    {"from": "box", "to": "search", "label": "full search"},
+    {"from": "search", "to": "log", "label": "what was searched"},
+    {"from": "log", "to": "agg", "label": "events"},
+    {"from": "agg", "to": "trending", "label": "last hour"},
+    {"from": "agg", "to": "counts", "label": "daily totals"},
+    {"from": "counts", "to": "builder", "label": "weeks of totals"},
+    {"from": "builder", "to": "snap", "label": "new index"},
+    {"from": "snap", "to": "index", "label": "load"}
+  ],
+  "flows": [
+    {"id": "type", "title": "Someone types", "steps": [
+      {"from": "box", "to": "edge", "text": "After a short pause, the box asks for 'weat'."},
+      {"from": "edge", "to": "suggest", "text": "The answer is not cached here."},
+      {"from": "suggest", "to": "index", "text": "One lookup returns 10 phrases, already sorted."},
+      {"from": "suggest", "to": "trending", "text": "It checks for rising phrases that start the same way."},
+      {"from": "suggest", "to": "blocked", "text": "It removes anything on the blocked list."},
+      {"from": "suggest", "to": "edge", "text": "The answer may be cached for a few minutes."},
+      {"from": "edge", "to": "box", "text": "Suggestions appear."}
+    ]},
+    {"id": "trend", "title": "A new trend appears", "steps": [
+      {"from": "box", "to": "search", "text": "Many people search for the same new phrase."},
+      {"from": "search", "to": "log", "text": "Each search is logged."},
+      {"from": "log", "to": "agg", "text": "The counting job sees the phrase rise far above its usual level."},
+      {"from": "agg", "to": "trending", "text": "It joins the trending list within minutes."},
+      {"from": "suggest", "to": "trending", "text": "The next request for that prefix includes it."}
+    ]},
+    {"id": "build", "title": "The daily build", "steps": [
+      {"from": "agg", "to": "counts", "text": "Totals are saved through the day."},
+      {"from": "counts", "to": "builder", "text": "The builder reads several weeks of totals, with recent days weighted more."},
+      {"from": "builder", "to": "snap", "text": "It writes a complete new index file."},
+      {"from": "snap", "to": "index", "text": "Machines load it one at a time, so the service never stops."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Trie or plain table?", "body": "A trie is a tree of letters: follow w, e, a and everything below starts with 'wea'. It saves memory by sharing beginnings. But finding the best 10 under a short prefix means searching a huge subtree. Storing the top 10 at each prefix fixes that. Once you do, a plain table from prefix to list works just as well and is easier to split across machines."},
+    {"title": "Splitting the index", "body": "Splitting by first letter is uneven, because far more searches start with s than with x. Measure traffic per prefix and draw the boundaries so each machine gets a similar share. Give the busiest parts more replicas."},
+    {"title": "Suggestions feed on themselves", "body": "Whatever you suggest gets clicked, which makes it more popular, so it is suggested more. Count typed searches more than clicked suggestions, or give new phrases an occasional chance."},
+    {"title": "Typos and personal results", "body": "Both cost extra. For typos, look up a corrected prefix only when the first lookup finds little. For personal results, let the browser mix in the user's own recent searches, so the shared answer can still be cached."}
+  ],
+  "tradeoffs": [
+    {"choice": "Work out rankings ahead of time", "instead": "Rank on each request", "because": "Requests become one lookup, and day-old rankings are fine for most phrases."},
+    {"choice": "A small trending list", "instead": "A fully live index", "because": "Only a few phrases change quickly, so only those need the fast path."},
+    {"choice": "Same answers for everyone", "instead": "Personal answers from the server", "because": "Shared answers can be cached at the edge, which removes most of the traffic."}
+  ],
+  "terms": [
+    {"term": "Prefix", "meaning": "The first letters of a word or phrase."},
+    {"term": "Trie", "meaning": "A tree where each step down adds one letter."},
+    {"term": "Debounce", "meaning": "Wait for a short pause in typing before sending a request."},
+    {"term": "Snapshot", "meaning": "A complete copy of data at one moment."}
+  ],
+  "practice": {
+    "prompt": "Design suggestions for a search box with 5 billion searches a day. Results must appear in under 100 ms while typing. Rankings may be a day old, but sudden trends should appear within minutes, and blocked terms must disappear right away.",
+    "hints": ["Which part of the work could be finished before anyone types?", "Thousands of people type the same three letters every second. Do they all need your servers?", "One list can be a day old and another cannot. Do they need the same pipeline?"],
+    "distractors": [
+      {"id": "x-sql", "kind": "sql-db", "label": "SQL LIKE query on phrases", "whyNot": "Finding and sorting every phrase that starts with 'a' on each keystroke is much too slow."},
+      {"id": "x-llm", "kind": "llm", "label": "Language model", "whyNot": "Generating text takes longer than the whole 100 ms budget and costs far more than a lookup."},
+      {"id": "x-ws", "kind": "websocket", "label": "WebSocket server", "whyNot": "Short cacheable requests work well here. An open connection would bypass the CDN."},
+      {"id": "x-queue", "kind": "queue", "label": "Request queue", "whyNot": "The user is waiting for the next letter. A request that has to wait is already useless."}
+    ],
+    "optionalNodes": ["edge", "snap"],
+    "acceptedEdges": [
+      {"from": "box", "to": "suggest", "note": "Fine without a CDN."},
+      {"from": "builder", "to": "index", "note": "Fine if the builder loads the index directly."},
+      {"from": "search", "to": "suggest", "note": "Fine if the search service offers both."},
+      {"from": "blocked", "to": "builder", "note": "Fine. Filtering at build time as well keeps bad terms out."},
+      {"from": "log", "to": "counts", "note": "Fine if the store does the counting itself."},
+      {"from": "agg", "to": "builder", "note": "Fine if totals are passed on without a separate store."}
+    ]
+  },
+  "sources": [
+    {"title": "Facebook: The life of a typeahead query", "url": "https://engineering.fb.com/2010/05/17/web/the-life-of-a-typeahead-query/"},
+    {"title": "Pinterest: Rebuilding the user typeahead", "url": "https://medium.com/pinterest-engineering/rebuilding-the-user-typeahead-9c5bf9723173"}
+  ]
+}

@@ -1,0 +1,130 @@
+{
+  "id": "payment-system",
+  "title": "Payment system",
+  "track": "software",
+  "difficulty": "hard",
+  "summary": "Charge customers exactly once, even when networks fail halfway, and be able to account for every cent.",
+  "requirements": {
+    "functional": ["A merchant can charge a customer and refund a charge", "Tell the merchant when a payment succeeds or fails", "Keep a full record of where money moved", "Find and fix differences with the card processor"],
+    "nonFunctional": ["A retry never charges twice", "No payment is ever lost or left unexplained", "Card numbers never touch these servers"]
+  },
+  "estimates": [
+    {"label": "Payments", "value": "about 116 per second", "how": "10M a day / 86,400 seconds"},
+    {"label": "Peak", "value": "about 1,160 per second", "how": "10 times the average, for sale days"},
+    {"label": "Ledger growth", "value": "about 8 GB a day", "how": "10M payments x 4 entries x 200 bytes"},
+    {"label": "Unclear results", "value": "about 10,000 a day", "how": "If 0.1% of calls to the processor time out: 10M x 0.001. Too many to fix by hand."}
+  ],
+  "api": [
+    {"method": "POST", "path": "/payments", "does": "Charges a card token. Requires an Idempotency-Key header."},
+    {"method": "GET", "path": "/payments/{id}", "does": "Returns the current status"},
+    {"method": "POST", "path": "/payments/{id}/refunds", "does": "Refunds all or part of a payment"},
+    {"method": "POST", "path": "/processor/webhooks", "does": "Receives results from the card processor"}
+  ],
+  "dataModel": [
+    {"name": "payments", "fields": ["payment_id (key)", "merchant_id", "amount in cents", "currency", "status: created, pending, succeeded, failed", "processor_ref"], "note": "Amounts are whole numbers of cents. Decimal fractions stored as floats cause rounding errors."},
+    {"name": "idempotency_keys", "fields": ["merchant_id + key (unique)", "request_hash", "response", "created_at"], "note": "Kept for at least 24 hours. The same key with a different request is an error."},
+    {"name": "outbox", "fields": ["event_id (key)", "payload", "sent_at"], "note": "Written in the same transaction as the payment change, so an event exists if and only if the change does."},
+    {"name": "ledger_entries", "fields": ["entry_id", "transaction_id", "account", "amount (+ or -)", "created_at"], "note": "Rows are only added, never edited. The entries of a transaction add up to zero."}
+  ],
+  "nodes": [
+    {"id": "merchant", "kind": "client", "label": "Merchant's server", "col": 0, "row": 0, "what": "Asks for a charge, using a card token and a unique key for this purchase.", "why": "It knows what was sold and must hear what happened.", "fails": "If it gets no answer, it repeats the request with the same key and gets the original result.", "alternatives": [{"name": "Charge from the browser", "tradeoff": "No merchant server, but anyone could change the amount."}]},
+    {"id": "api", "kind": "service", "label": "Payment API", "col": 1, "row": 1, "what": "Checks the request, saves it, calls the card processor, and records the result.", "why": "One place enforces that each key is charged at most once.", "fails": "The payment stays pending in the database. A background check asks the processor what happened and finishes it.", "alternatives": [{"name": "Accept now, charge later from a queue", "tradeoff": "Handles bigger spikes, but the shopper does not learn the result right away."}]},
+    {"id": "db", "kind": "sql-db", "label": "Payments database", "col": 2, "row": 1, "what": "Stores payments, idempotency keys, and the outbox of events to send.", "why": "All three must change together, which is what a transaction is for.", "fails": "A synchronous replica takes over with no lost payments. Until then, new charges are refused, which is safer than guessing.", "alternatives": [{"name": "NoSQL with conditional writes", "tradeoff": "Scales further, but multi-row guarantees are limited and harder to reason about."}]},
+    {"id": "processor", "kind": "external", "label": "Card processor", "col": 1, "row": 2, "what": "Talks to the card networks and banks, and moves the real money.", "why": "Only licensed companies can connect to the card networks.", "fails": "The payment fails cleanly, or goes to a second processor if you have one. Never do that while the first result is unknown.", "alternatives": [{"name": "Several processors", "tradeoff": "Better uptime and rates, but tokens and reports differ for each."}]},
+    {"id": "receiver", "kind": "service", "label": "Webhook receiver", "col": 2, "row": 2, "what": "Accepts results that the processor sends later, checks the signature, and updates the payment.", "why": "Some results take minutes or days, such as bank transfers and disputes.", "fails": "The processor keeps retrying for days. Reconciliation catches anything still missed.", "alternatives": [{"name": "Poll the processor for changes", "tradeoff": "No public endpoint, but slower and full of empty checks."}]},
+    {"id": "relay", "kind": "worker", "label": "Outbox relay", "col": 3, "row": 1, "what": "Reads new outbox rows and publishes them, then marks them as sent.", "why": "Writing to a database and a stream separately can fail in between. The outbox closes that gap.", "fails": "Events wait in the table and go out after a restart. Some may go out twice.", "alternatives": [{"name": "Change data capture", "tradeoff": "Reads the database log instead of polling a table, with another tool to run."}]},
+    {"id": "events", "kind": "stream", "label": "Payment events", "col": 4, "row": 1, "what": "Carries each payment change to everyone who needs it.", "why": "The ledger and the merchant notices can fail or lag without affecting a charge.", "fails": "Events stay in the outbox until it is back.", "alternatives": [{"name": "Direct calls to each service", "tradeoff": "Easy to follow, but one slow service holds up all the others."}]},
+    {"id": "ledger", "kind": "service", "label": "Ledger service", "col": 5, "row": 1, "what": "Turns each event into balanced entries: money leaves one account and enters another.", "why": "Balances that you can recompute from entries can be trusted and audited.", "fails": "It catches up from the stream. The event ID stops it from recording the same event twice.", "alternatives": [{"name": "Keep only a balance per account", "tradeoff": "Much less data, but you cannot explain how a balance came to be."}]},
+    {"id": "ledgerdb", "kind": "sql-db", "label": "Ledger database", "col": 6, "row": 1, "what": "Stores every entry forever. Nothing is changed or deleted.", "why": "A mistake is fixed by adding an opposite entry, so the history stays complete.", "fails": "Balances are out of date for a while. Charges continue.", "alternatives": [{"name": "Purpose-built ledger database", "tradeoff": "Enforces the rules for you, with a smaller choice of tools."}]},
+    {"id": "notifier", "kind": "worker", "label": "Merchant notifier", "col": 3, "row": 0, "what": "Sends signed webhooks to the merchant and retries for days if there is no answer.", "why": "Shipping should start when the payment is confirmed, not when a browser returns to the page.", "fails": "Notices are late. The merchant can still ask for the status.", "alternatives": [{"name": "Merchant polls for status", "tradeoff": "Nothing to deliver, but slower and more load."}]},
+    {"id": "recon", "kind": "worker", "label": "Reconciliation job", "col": 3, "row": 3, "what": "Compares the processor's daily report with the ledger, line by line, and flags differences.", "why": "It is the only check that does not trust your own code.", "fails": "Differences are found a day late. Alert if it does not finish.", "alternatives": [{"name": "Compare continuously", "tradeoff": "Finds problems in minutes, but the processor must offer live data."}]}
+  ],
+  "edges": [
+    {"from": "merchant", "to": "api", "label": "charge + key"},
+    {"from": "api", "to": "db", "label": "save, one transaction"},
+    {"from": "api", "to": "processor", "label": "authorize"},
+    {"from": "processor", "to": "receiver", "label": "signed webhook"},
+    {"from": "receiver", "to": "db", "label": "update status"},
+    {"from": "db", "to": "relay", "label": "new outbox rows"},
+    {"from": "relay", "to": "events", "label": "publish"},
+    {"from": "events", "to": "ledger", "label": "payment changed"},
+    {"from": "ledger", "to": "ledgerdb", "label": "balanced entries"},
+    {"from": "events", "to": "notifier", "label": "payment changed"},
+    {"from": "notifier", "to": "merchant", "label": "signed webhook"},
+    {"from": "processor", "to": "recon", "label": "daily report"},
+    {"from": "recon", "to": "ledgerdb", "label": "compare"}
+  ],
+  "flows": [
+    {"id": "charge", "title": "A successful charge", "steps": [
+      {"from": "merchant", "to": "api", "text": "The merchant sends an amount, a card token, and an idempotency key."},
+      {"from": "api", "to": "db", "text": "It saves the key and a pending payment before doing anything else."},
+      {"from": "api", "to": "processor", "text": "It asks the processor for the money, passing its own unique reference."},
+      {"from": "processor", "to": "api", "text": "The bank approves."},
+      {"from": "api", "to": "db", "text": "One transaction marks the payment as succeeded and adds an outbox event."},
+      {"from": "api", "to": "merchant", "text": "The merchant gets the result."},
+      {"from": "db", "to": "relay", "text": "The relay sees the new outbox row."},
+      {"from": "relay", "to": "events", "text": "It publishes the event."},
+      {"from": "events", "to": "ledger", "text": "The ledger service receives it."},
+      {"from": "ledger", "to": "ledgerdb", "text": "It adds entries that sum to zero."},
+      {"from": "events", "to": "notifier", "text": "The notifier receives the same event."},
+      {"from": "notifier", "to": "merchant", "text": "It sends a signed webhook."}
+    ]},
+    {"id": "timeout", "title": "The processor does not answer", "steps": [
+      {"from": "merchant", "to": "api", "text": "The merchant asks for a charge."},
+      {"from": "api", "to": "db", "text": "A pending payment is saved."},
+      {"from": "api", "to": "processor", "text": "The call times out. The card may or may not have been charged."},
+      {"from": "api", "to": "merchant", "text": "The honest answer is pending, not failed."},
+      {"from": "merchant", "to": "api", "text": "The merchant retries with the same key."},
+      {"from": "api", "to": "db", "text": "The key is known, so no second charge is made and the current status is returned."},
+      {"from": "processor", "to": "receiver", "text": "The processor's webhook says it went through."},
+      {"from": "receiver", "to": "db", "text": "The payment becomes succeeded, with an outbox event."}
+    ]},
+    {"id": "reconcile", "title": "Daily check", "steps": [
+      {"from": "processor", "to": "recon", "text": "The processor's report for yesterday arrives."},
+      {"from": "recon", "to": "ledgerdb", "text": "Each line is matched with ledger entries. Anything missing, extra, or different is flagged."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Idempotency keys", "body": "The merchant makes one key per purchase and sends it on every try. The server stores the key with a unique constraint before charging. If two copies arrive together, one insert fails and that request waits for the first result. Store a hash of the request too, so a key reused for a different amount is rejected."},
+    {"title": "A timeout is not a failure", "body": "When a call times out, you do not know if it worked. Marking it failed and trying again is how people get charged twice. Keep it pending, ask the processor using your own reference, and only then decide."},
+    {"title": "Double-entry bookkeeping", "body": "Every movement has at least two entries that sum to zero. A $100 sale with a $3 fee might be: customer funds -100, merchant +97, fees +3. If the sum of all entries is ever not zero, there is a bug. You find it right away instead of at the end of the year."},
+    {"title": "Keeping card numbers out", "body": "The card form is hosted by the processor inside the page. It gives the merchant a token that is useless to anyone else. Your servers never see a card number, which shrinks the security rules (PCI DSS) you must meet."}
+  ],
+  "tradeoffs": [
+    {"choice": "Consistency over availability", "instead": "Accepting payments during a database failure", "because": "A refused payment can be tried again. A double charge or a lost one costs trust."},
+    {"choice": "Outbox table", "instead": "Writing to the database and the stream separately", "because": "A crash between two writes would leave the ledger and the payment in disagreement."},
+    {"choice": "Append-only ledger", "instead": "Updating balances in place", "because": "It takes more space, but every balance can be explained."}
+  ],
+  "terms": [
+    {"term": "Idempotent", "meaning": "Doing it twice has the same effect as doing it once."},
+    {"term": "Webhook", "meaning": "An HTTP request a service sends you when something happens."},
+    {"term": "Outbox", "meaning": "A table of events to publish, saved in the same transaction as the change they describe."},
+    {"term": "Reconciliation", "meaning": "Comparing two independent records to find differences."},
+    {"term": "Authorize and capture", "meaning": "First the bank reserves the money, then you collect it."}
+  ],
+  "practice": {
+    "prompt": "Design a payment service that handles 10 million payments a day through an outside card processor. Calls to it sometimes time out with an unknown result. No customer may be charged twice, and the books must always balance.",
+    "hints": ["The request timed out. Did the charge happen? Who knows for sure?", "What could the merchant send so that you recognize a retry?", "The database saved the payment, but publishing the event failed. How do you prevent that gap?", "How would you find a bug in your own bookkeeping?"],
+    "distractors": [
+      {"id": "x-cache", "kind": "cache", "label": "Payment status cache", "whyNot": "A stale status here can lead to a double charge. At about 1,000 a second, the database can answer directly."},
+      {"id": "x-float", "kind": "nosql-db", "label": "Eventually consistent balance store", "whyNot": "Two servers could both see enough money and both spend it. Money needs strict consistency."},
+      {"id": "x-vault", "kind": "object-storage", "label": "Card number storage", "whyNot": "Storing cards yourself brings heavy security rules. The processor's tokens make it unnecessary."},
+      {"id": "x-ws", "kind": "websocket", "label": "WebSocket server", "whyNot": "Merchants' servers can take a webhook. They do not need an open connection."}
+    ],
+    "optionalNodes": ["notifier"],
+    "acceptedEdges": [
+      {"from": "recon", "to": "db", "note": "Fine if the job also compares with the payments table."},
+      {"from": "db", "to": "events", "note": "Fine if change data capture publishes straight from the database."},
+      {"from": "api", "to": "events", "note": "Risky without an outbox, but a common first version."},
+      {"from": "relay", "to": "ledger", "note": "Fine if the relay calls the ledger without a stream."},
+      {"from": "relay", "to": "notifier", "note": "Fine if the relay calls the notifier without a stream."},
+      {"from": "ledger", "to": "recon", "note": "Fine if the job reads the ledger through its service."}
+    ]
+  },
+  "sources": [
+    {"title": "Stripe: Designing robust and predictable APIs with idempotency", "url": "https://stripe.com/blog/idempotency"},
+    {"title": "Stripe: Ledger, a system for tracking and validating money movement", "url": "https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement"},
+    {"title": "AWS: Transactional outbox pattern", "url": "https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html"},
+    {"title": "Stripe docs: Idempotent requests", "url": "https://docs.stripe.com/api/idempotent_requests"}
+  ]
+}

@@ -1,0 +1,96 @@
+{
+  "id": "url-shortener",
+  "title": "URL shortener",
+  "track": "software",
+  "difficulty": "easy",
+  "summary": "Turn long links into short ones and redirect visitors quickly, even when one link goes viral.",
+  "requirements": {
+    "functional": ["Create a short link for a long URL", "Redirect a short link to its long URL", "Count clicks per link"],
+    "nonFunctional": ["Redirects feel instant (under 100 ms at the server)", "Reads far outnumber writes, about 100 to 1", "A link never changes its target or disappears"]
+  },
+  "estimates": [
+    {"label": "Writes", "value": "about 40 per second", "how": "100M new links a month / 2.6M seconds"},
+    {"label": "Reads", "value": "about 4,000 per second", "how": "40 writes x 100 reads per write"},
+    {"label": "Storage", "value": "about 3 TB over 5 years", "how": "100M x 60 months x 500 bytes"},
+    {"label": "Code length", "value": "7 characters", "how": "62^7 is about 3.5 trillion codes, far above 6 billion links"}
+  ],
+  "api": [
+    {"method": "POST", "path": "/links", "does": "Takes a long URL and returns a short code"},
+    {"method": "GET", "path": "/{code}", "does": "Returns a 302 redirect to the long URL"},
+    {"method": "GET", "path": "/links/{code}/stats", "does": "Returns the click count"}
+  ],
+  "dataModel": [
+    {"name": "links", "fields": ["code (primary key)", "long_url", "owner_id", "created_at"], "note": "Every redirect is a lookup by code, so a key-value store fits."},
+    {"name": "clicks", "fields": ["code", "hour", "count"], "note": "Stored as hourly totals, not one row per click."}
+  ],
+  "nodes": [
+    {"id": "browser", "kind": "client", "label": "Browser", "col": 0, "row": 1, "what": "Asks for a short link and follows the redirect it gets back.", "why": "It is where every request starts.", "fails": "A slow network makes the redirect feel slow no matter how fast the servers are.", "alternatives": [{"name": "Mobile app", "tradeoff": "Same API, but the app must handle redirects itself."}]},
+    {"id": "lb", "kind": "load-balancer", "label": "Load balancer", "col": 1, "row": 1, "what": "Spreads requests across the link servers and skips unhealthy ones.", "why": "One server is a single point of failure and has a traffic ceiling.", "fails": "If it goes down, everything does, so run at least two or use a managed one.", "alternatives": [{"name": "DNS round robin", "tradeoff": "Cheaper, but keeps sending users to dead servers until DNS caches expire."}]},
+    {"id": "links", "kind": "service", "label": "Link service", "col": 2, "row": 1, "what": "Creates codes and answers redirects. It keeps no state, so any copy can serve any request.", "why": "Stateless servers can be added or removed as traffic changes.", "fails": "A crashed copy loses only its in-flight requests. The load balancer routes around it.", "alternatives": [{"name": "Separate read and write services", "tradeoff": "Each scales alone, at the cost of a second thing to deploy."}]},
+    {"id": "ids", "kind": "service", "label": "ID generator", "col": 2, "row": 0, "what": "Hands each link server a block of unused numbers, which it encodes in base 62 to make codes.", "why": "Unique numbers mean codes never collide, so there is no check-and-retry on write.", "fails": "Servers keep working from their current block for a while. Unused numbers in a lost block are simply skipped.", "alternatives": [{"name": "Hash the URL", "tradeoff": "No extra service, but shortened hashes collide and need a retry."}, {"name": "Random codes", "tradeoff": "Hard to guess, but every write must check that the code is free."}]},
+    {"id": "cache", "kind": "cache", "label": "Link cache", "col": 3, "row": 1, "what": "Keeps popular codes and their long URLs in memory.", "why": "A small share of links gets most of the clicks, so most reads never reach the database.", "fails": "Reads fall through to the database, which must survive that burst.", "alternatives": [{"name": "CDN caching of redirects", "tradeoff": "Even faster, but clicks served at the edge are harder to count."}]},
+    {"id": "db", "kind": "nosql-db", "label": "Link store", "col": 3, "row": 0, "what": "The permanent record of code to long URL.", "why": "Lookups are by one key with no joins, which key-value stores spread across machines easily.", "fails": "Replicas take over. Without them, uncached links stop working.", "alternatives": [{"name": "PostgreSQL", "tradeoff": "3 TB is manageable and you get transactions, but you handle sharding yourself if you outgrow it."}]},
+    {"id": "events", "kind": "stream", "label": "Click stream", "col": 3, "row": 2, "what": "Holds click events until something processes them.", "why": "The redirect does not wait for counting.", "fails": "Counts are delayed or lost, but redirects keep working.", "alternatives": [{"name": "Update a counter on each click", "tradeoff": "Simpler, but a viral link turns one row into a bottleneck."}]},
+    {"id": "counter", "kind": "worker", "label": "Click counter", "col": 4, "row": 2, "what": "Reads clicks in batches and adds them to hourly totals.", "why": "One write per batch is far cheaper than one per click.", "fails": "Events wait in the stream and it catches up after a restart.", "alternatives": [{"name": "Stream processor such as Flink", "tradeoff": "Handles richer analytics, with much more to operate."}]},
+    {"id": "stats", "kind": "sql-db", "label": "Stats database", "col": 5, "row": 2, "what": "Stores hourly click totals.", "why": "Totals are small and get queried by time range, which SQL does well.", "fails": "Stats pages go stale. Redirects are unaffected.", "alternatives": [{"name": "Columnar store such as ClickHouse", "tradeoff": "Better for slicing raw clicks by country or device."}]}
+  ],
+  "edges": [
+    {"from": "browser", "to": "lb", "label": "HTTPS"},
+    {"from": "lb", "to": "links", "label": "HTTP"},
+    {"from": "links", "to": "ids", "label": "get ID block"},
+    {"from": "links", "to": "cache", "label": "look up code"},
+    {"from": "links", "to": "db", "label": "read and write"},
+    {"from": "links", "to": "events", "label": "click event"},
+    {"from": "events", "to": "counter", "label": "batches"},
+    {"from": "counter", "to": "stats", "label": "hourly totals"}
+  ],
+  "flows": [
+    {"id": "redirect", "title": "Follow a short link", "steps": [
+      {"from": "browser", "to": "lb", "text": "The browser requests /aZ3kP9q."},
+      {"from": "lb", "to": "links", "text": "The load balancer picks a healthy link server."},
+      {"from": "links", "to": "cache", "text": "The server checks the cache first. This time the code is not there."},
+      {"from": "links", "to": "db", "text": "On a miss, it reads the link from the store."},
+      {"from": "links", "to": "cache", "text": "It saves the result so the next visitor gets a cache hit."},
+      {"from": "links", "to": "events", "text": "It records the click without waiting for it to be counted."},
+      {"from": "links", "to": "lb", "text": "It answers with a 302 redirect."},
+      {"from": "lb", "to": "browser", "text": "The browser goes to the long URL."}
+    ]},
+    {"id": "create", "title": "Create a short link", "steps": [
+      {"from": "browser", "to": "lb", "text": "The user submits a long URL."},
+      {"from": "lb", "to": "links", "text": "Any link server can take the request."},
+      {"from": "links", "to": "ids", "text": "If its block of numbers has run out, the server asks for another."},
+      {"from": "links", "to": "db", "text": "It encodes the next number in base 62 and saves the link."},
+      {"from": "links", "to": "lb", "text": "It returns the short code."},
+      {"from": "lb", "to": "browser", "text": "The user sees the new short link."}
+    ]},
+    {"id": "count", "title": "Count clicks", "steps": [
+      {"from": "events", "to": "counter", "text": "The worker pulls a batch of click events."},
+      {"from": "counter", "to": "stats", "text": "It adds them up and writes one total per link per hour."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "301 or 302?", "body": "A 301 is permanent, so browsers cache it and skip your server next time. That cuts load but hides repeat clicks. A 302 sends every click through you, so counts stay accurate. Pick 302 if you care about stats."},
+    {"title": "When one link goes viral", "body": "All requests for one code hit the same cache node. Keep the hottest codes in each link server's own memory for a few seconds. Links never change, so stale copies are not a concern."},
+    {"title": "Guessable codes", "body": "Sequential numbers let anyone walk through every link. Scramble the number with a reversible function before encoding it, which keeps codes unique but hard to predict."}
+  ],
+  "tradeoffs": [
+    {"choice": "Counter-based IDs", "instead": "Hashing the URL", "because": "No collisions to handle, at the cost of one small extra service."},
+    {"choice": "Counting clicks later", "instead": "Counting during the redirect", "because": "Redirect speed matters more than up-to-the-second stats."}
+  ],
+  "terms": [
+    {"term": "Base 62", "meaning": "Writing a number with 0-9, a-z, and A-Z, which makes it shorter."},
+    {"term": "Cache hit", "meaning": "The data was already in the cache, so the database was not needed."}
+  ],
+  "practice": {
+    "prompt": "Design a service that shortens links, redirects 4,000 visitors a second, and counts clicks without slowing redirects down.",
+    "hints": ["Reads outnumber writes 100 to 1. What sits in front of the database?", "How do two servers avoid making the same code?", "Does the visitor need to wait for the click to be counted?"],
+    "distractors": [
+      {"id": "x-search", "kind": "search-index", "label": "Search index", "whyNot": "Links are looked up by exact code, so there is nothing to search."},
+      {"id": "x-ws", "kind": "websocket", "label": "WebSocket server", "whyNot": "A redirect is one request and one response. No open connection is needed."},
+      {"id": "x-files", "kind": "object-storage", "label": "Object storage", "whyNot": "Each record is a few hundred bytes. Object storage is for large files."}
+    ],
+    "optionalNodes": [],
+    "acceptedEdges": [{"from": "cache", "to": "db", "note": "Fine if the cache loads misses itself (read-through)."}]
+  },
+  "sources": [{"title": "RFC 9110: HTTP Semantics, redirection status codes", "url": "https://www.rfc-editor.org/rfc/rfc9110#name-redirection-3xx"}]
+}

@@ -1,0 +1,137 @@
+{
+  "id": "content-moderation",
+  "title": "Content moderation",
+  "track": "ai",
+  "difficulty": "medium",
+  "summary": "Check 50 million posts a day for harmful content, act fast on clear cases, and give people the time to judge the hard ones.",
+  "requirements": {
+    "functional": ["Check every post, with text and images", "Block clear violations before anyone sees them", "Send unclear cases to human reviewers", "Let users appeal a decision"],
+    "nonFunctional": ["Most posts go live within 2 seconds", "Every decision can be explained later", "Rules can change without training a new model"]
+  },
+  "estimates": [
+    {"label": "Posts", "value": "about 580 per second, 1,740 at peak", "how": "50M a day / 86,400 seconds, with peaks at 3 times that"},
+    {"label": "Harmful posts", "value": "about 250,000 a day", "how": "If 0.5% break the rules"},
+    {"label": "False alarms from one model", "value": "about 497,500 a day", "how": "1% of the 49.75M good posts. With 95% of bad posts caught (237,500), only about 1 flag in 3 is right."},
+    {"label": "Cases for the larger model", "value": "about 12 per second", "how": "2% of posts are unclear: 1M a day / 86,400"},
+    {"label": "Reviewers needed", "value": "about 140", "how": "5% of unclear posts = 50,000 cases a day x 1 minute / 360 working minutes per person"}
+  ],
+  "api": [
+    {"method": "POST", "path": "/posts", "does": "Submits a post. It stays hidden until the first checks pass."},
+    {"method": "GET", "path": "/posts/{id}/status", "does": "Returns live, in review, or removed, with the reason"},
+    {"method": "POST", "path": "/posts/{id}/appeal", "does": "Asks for a person to look again"},
+    {"method": "PUT", "path": "/policies/{category}", "does": "Changes limits for a category"}
+  ],
+  "dataModel": [
+    {"name": "decisions", "fields": ["post_id", "action", "category", "scores", "model_version", "policy_version", "decided_by"], "note": "Rows are only added. It answers: why was my post removed, and by what rule?"},
+    {"name": "policies", "fields": ["category", "block above", "review above", "version"], "note": "Limits are data, so changing one needs no deploy."},
+    {"name": "review_cases", "fields": ["case_id", "post_id", "priority: harm x reach", "status", "assigned_to"], "note": "Sorted by how much damage waiting could do."}
+  ],
+  "nodes": [
+    {"id": "poster", "kind": "client", "label": "User", "col": 0, "row": 1, "what": "Submits a post and sees whether it is live, in review, or removed.", "why": "People accept a decision more easily if they know the reason.", "fails": "The post stays a draft on the phone and can be sent again.", "alternatives": [{"name": "Check on the phone first", "tradeoff": "Private and instant, but users can get around it."}]},
+    {"id": "posts", "kind": "service", "label": "Post service", "col": 1, "row": 1, "what": "Saves the post as hidden, asks for a check, and shows it once it passes.", "why": "It owns whether others can see a post. Moderation only tells it what was decided.", "fails": "New posts fail. Existing ones are not affected.", "alternatives": [{"name": "Show first, check after", "tradeoff": "Feels faster, but harmful posts are seen before they are caught."}]},
+    {"id": "media", "kind": "object-storage", "label": "Media storage", "col": 1, "row": 0, "what": "Stores images and videos. The public cannot open a file until its post is approved.", "why": "Models and reviewers need the original file.", "fails": "Posts with images wait. Text posts continue.", "alternatives": [{"name": "Store with the post", "tradeoff": "Fine for text, too slow and costly for video."}]},
+    {"id": "checks", "kind": "stream", "label": "Posts to check", "col": 2, "row": 1, "what": "Holds new and edited posts until they are checked.", "why": "A burst of posts makes checks slower instead of making posting fail.", "fails": "Posts stay hidden until it is back. If that takes long, text from trusted users can go live and be checked later.", "alternatives": [{"name": "Direct call with a timeout", "tradeoff": "Faster in quiet times, but a slow model makes posting fail."}]},
+    {"id": "mod", "kind": "worker", "label": "Moderation worker", "col": 3, "row": 1, "what": "Runs cheap checks first and costly ones only if needed, then applies the policy.", "why": "99% of posts are simple. Spending the most on the hardest 2% keeps this affordable.", "fails": "Another worker picks up the post. Checking twice gives the same result.", "alternatives": [{"name": "Run every check on every post", "tradeoff": "Simpler, but would send 50 times as many posts to the large model."}]},
+    {"id": "hash", "kind": "guardrail", "label": "Known bad images", "col": 3, "row": 0, "what": "Compares an image's fingerprint with a list of banned ones. The fingerprint survives resizing and small edits.", "why": "The worst images are often copies of ones already known. No model has to look, and neither does a person.", "fails": "Hold posts with images until it is back. These are the cases you cannot miss.", "alternatives": [{"name": "Exact file hash", "tradeoff": "Never wrong, but changing one pixel gets around it."}]},
+    {"id": "classifier", "kind": "model-server", "label": "Fast classifier", "col": 4, "row": 1, "what": "A small model that gives each post a score from 0 to 1 for each kind of harm, in a few milliseconds.", "why": "It clears most posts at a cost low enough to run on everything.", "fails": "Posts wait in the stream. Do not send all of them to the large model, which would be overloaded at once.", "alternatives": [{"name": "Banned word list", "tradeoff": "Easy to explain, but it flags harmless uses and misses new slang."}]},
+    {"id": "llm", "kind": "llm", "label": "Large language model", "col": 4, "row": 0, "what": "Reads an unclear post along with the written policy and says which rule applies, and why.", "why": "It understands context, such as a news report that quotes a slur.", "fails": "Unclear cases go straight to human reviewers. The line gets longer.", "alternatives": [{"name": "Always ask a person", "tradeoff": "Best judgment, but 1 million cases a day would need thousands of reviewers."}]},
+    {"id": "decisions", "kind": "sql-db", "label": "Decision record", "col": 2, "row": 2, "what": "Stores each decision with the scores, the rule, and who or what decided.", "why": "Appeals, audits, and training all need to know what happened and why.", "fails": "Posts wait. No decision should take effect without a record.", "alternatives": [{"name": "Only log removals", "tradeoff": "Less data, but you cannot find harmful posts that were let through."}]},
+    {"id": "review", "kind": "queue", "label": "Review queue", "col": 3, "row": 2, "what": "Lists cases for people, with the most harmful and most viewed first.", "why": "Reviewers have limited time, so order matters more than speed.", "fails": "Cases are in the decision record and can be queued again.", "alternatives": [{"name": "First in, first out", "tradeoff": "Fair, but a spreading threat waits behind mild spam."}]},
+    {"id": "reviewer", "kind": "client", "label": "Human reviewers", "col": 3, "row": 3, "what": "Decide unclear cases and appeals. They see the post, its context, and the rule.", "why": "Some calls need judgment, and mistakes need someone who can fix them.", "fails": "Cases pile up. Raise the bar for review so that only the most serious ones wait.", "alternatives": [{"name": "Community moderators", "tradeoff": "Know their community well, but decisions vary."}]},
+    {"id": "trainer", "kind": "worker", "label": "Training job", "col": 4, "row": 3, "what": "Uses human decisions to train the next version of the fast classifier.", "why": "People invent new ways around the rules every week.", "fails": "The current model stays in use and slowly gets worse.", "alternatives": [{"name": "Change only the prompt of the large model", "tradeoff": "No training needed, but that model is too costly for every post."}]}
+  ],
+  "edges": [
+    {"from": "poster", "to": "posts", "label": "new post, appeal"},
+    {"from": "posts", "to": "media", "label": "save images"},
+    {"from": "posts", "to": "checks", "label": "please check"},
+    {"from": "checks", "to": "mod", "label": "next post"},
+    {"from": "mod", "to": "hash", "label": "known image?"},
+    {"from": "mod", "to": "classifier", "label": "scores"},
+    {"from": "mod", "to": "llm", "label": "unclear cases"},
+    {"from": "mod", "to": "decisions", "label": "action and reason"},
+    {"from": "mod", "to": "review", "label": "needs a person"},
+    {"from": "review", "to": "reviewer", "label": "worst first"},
+    {"from": "reviewer", "to": "decisions", "label": "final decision"},
+    {"from": "reviewer", "to": "trainer", "label": "labels"},
+    {"from": "trainer", "to": "classifier", "label": "new model"},
+    {"from": "decisions", "to": "posts", "label": "show or hide"}
+  ],
+  "flows": [
+    {"id": "clean", "title": "A harmless post", "steps": [
+      {"from": "poster", "to": "posts", "text": "Someone posts a holiday photo."},
+      {"from": "posts", "to": "media", "text": "The photo is saved but not public yet."},
+      {"from": "posts", "to": "checks", "text": "The post joins the stream."},
+      {"from": "checks", "to": "mod", "text": "A worker picks it up."},
+      {"from": "mod", "to": "hash", "text": "The image is not on the banned list."},
+      {"from": "mod", "to": "classifier", "text": "All scores are close to zero."},
+      {"from": "mod", "to": "decisions", "text": "The post is approved, with the scores saved."},
+      {"from": "decisions", "to": "posts", "text": "It goes live after about a second."}
+    ]},
+    {"id": "unclear", "title": "An unclear post", "steps": [
+      {"from": "checks", "to": "mod", "text": "A post quotes a threat that someone received."},
+      {"from": "mod", "to": "classifier", "text": "The score for violence is 0.6. That is too high to approve and too low to remove."},
+      {"from": "mod", "to": "llm", "text": "The large model reads it with the policy. It thinks the author is the victim, but is not sure."},
+      {"from": "mod", "to": "review", "text": "The case goes to a person, near the front."},
+      {"from": "review", "to": "reviewer", "text": "A reviewer opens it within minutes."},
+      {"from": "reviewer", "to": "decisions", "text": "They approve it and note why."},
+      {"from": "decisions", "to": "posts", "text": "The post goes live."},
+      {"from": "reviewer", "to": "trainer", "text": "The decision becomes a training example."},
+      {"from": "trainer", "to": "classifier", "text": "The next version handles quotes better."}
+    ]},
+    {"id": "appeal", "title": "An appeal", "steps": [
+      {"from": "poster", "to": "posts", "text": "The user thinks a removal was wrong."},
+      {"from": "posts", "to": "checks", "text": "The post comes back, marked as an appeal."},
+      {"from": "checks", "to": "mod", "text": "Appeals skip the models."},
+      {"from": "mod", "to": "review", "text": "It goes to a reviewer who did not make the first decision."},
+      {"from": "review", "to": "reviewer", "text": "They see the post, the rule, and the first decision."},
+      {"from": "reviewer", "to": "decisions", "text": "They overturn it, which is recorded next to the first decision."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Why most flags can be wrong", "body": "Harm is rare. Take 1,000 posts with 5 bad ones. A model that catches 95% of bad posts and wrongly flags 1% of good ones finds about 5 bad posts, and flags 10 good ones. So two flags in three are wrong, even though the model sounds excellent. This is why a flag leads to a second look, and only very high scores remove a post automatically."},
+    {"title": "Two limits instead of one", "body": "Each category has two limits. Above the higher one, remove at once. Below the lower one, approve. In between, look closer. The gap can differ by category: for threats of violence, review even low scores, and for spam, accept a few mistakes. Moving a limit takes seconds, while training a new model takes days."},
+    {"title": "Finding examples worth labeling", "body": "Labeling random posts is wasteful when 995 of 1,000 are fine. Pick posts the model is unsure about, or where two models disagree. This is called active learning. Still label a small random sample, because it is the only way to see what the model misses without knowing it."},
+    {"title": "People do this work", "body": "Reviewers see terrible things all day. Blur images by default, show known material as a match instead of the picture, limit time on the hardest categories, and offer support. Models should take the worst content away from people wherever they can."}
+  ],
+  "tradeoffs": [
+    {"choice": "Check before showing", "instead": "Check after showing", "because": "A delay of a second is hardly noticed, and harm that was never seen needs no cleanup."},
+    {"choice": "Cheap checks first", "instead": "One large model for all", "because": "The same quality on hard cases, for a small part of the cost."},
+    {"choice": "Limits as data", "instead": "Limits in the model or code", "because": "Policy staff can react to an event within minutes."}
+  ],
+  "terms": [
+    {"term": "Classifier", "meaning": "A model that sorts things into categories, usually with a score for each."},
+    {"term": "Precision", "meaning": "Of all the posts that were flagged, the share that were really bad."},
+    {"term": "Recall", "meaning": "Of all the bad posts, the share that were caught."},
+    {"term": "Threshold", "meaning": "The score at which an action is taken."},
+    {"term": "LLM", "meaning": "Large language model: a model that reads and writes text and can follow written rules."},
+    {"term": "Perceptual hash", "meaning": "A fingerprint of how an image looks. Similar images have similar fingerprints."},
+    {"term": "Active learning", "meaning": "Choosing the most useful examples for people to label."},
+    {"term": "Label", "meaning": "The correct answer for an example, given by a person and used for training."}
+  ],
+  "practice": {
+    "prompt": "Design moderation for an app with 50 million posts a day. Clear violations must never be shown, normal posts should appear within 2 seconds, and difficult cases need a person. You have money for about 150 reviewers.",
+    "hints": ["If 1 post in 200 is bad, how many of a model's alarms will be false?", "Which check is so cheap that it can run on everything, and which is not?", "A banned image comes back slightly cropped. Do you need a model to spot it?", "The rules change tonight. Must you train something first?"],
+    "distractors": [
+      {"id": "x-vector", "kind": "vector-db", "label": "Vector database for RAG", "whyNot": "The policy is short enough to give to the model in full. There is no large set of documents to search."},
+      {"id": "x-cache", "kind": "cache", "label": "Cache of decisions by user", "whyNot": "A user with 100 good posts can still write a bad one. Each post needs its own check."},
+      {"id": "x-ratelimit", "kind": "rate-limiter", "label": "Rate limiter as moderation", "whyNot": "It slows down spam, but says nothing about whether a post is harmful."},
+      {"id": "x-cron", "kind": "scheduler", "label": "Nightly scan", "whyNot": "Harmful posts would be public for hours before anything happens."}
+    ],
+    "optionalNodes": ["llm", "trainer"],
+    "acceptedEdges": [
+      {"from": "mod", "to": "media", "note": "Correct in practice. Models read the image from storage."},
+      {"from": "reviewer", "to": "media", "note": "Fine. Reviewers need to see the image."},
+      {"from": "llm", "to": "review", "note": "Fine if unclear results go straight to people."},
+      {"from": "decisions", "to": "trainer", "note": "Fine. The record also has all the human labels."},
+      {"from": "posts", "to": "review", "note": "Fine if appeals go straight to people."},
+      {"from": "posts", "to": "mod", "note": "Fine if the check is a direct call."},
+      {"from": "reviewer", "to": "hash", "note": "Fine. Confirmed images join the banned list."},
+      {"from": "decisions", "to": "review", "note": "Fine if cases are created from the record."}
+    ]
+  },
+  "sources": [
+    {"title": "Markov et al. (OpenAI): A holistic approach to undesired content detection", "url": "https://arxiv.org/abs/2208.03274"},
+    {"title": "Meta: Open-sourcing photo and video matching technology", "url": "https://about.fb.com/news/2019/08/open-source-photo-video-matching/"},
+    {"title": "Meta: PDQ image hashing (README)", "url": "https://raw.githubusercontent.com/facebook/ThreatExchange/main/pdq/README.md"}
+  ]
+}

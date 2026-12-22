@@ -1,0 +1,122 @@
+{
+  "id": "ticket-booking",
+  "title": "Ticket booking",
+  "track": "software",
+  "difficulty": "hard",
+  "summary": "Sell 50,000 numbered seats to 2 million people who all arrive at once, without selling any seat twice.",
+  "requirements": {
+    "functional": ["Show which seats are free", "Hold chosen seats for 8 minutes while the buyer pays", "Turn a paid hold into tickets", "Release seats when the buyer gives up"],
+    "nonFunctional": ["No seat is ever sold twice", "The site stays usable when a big sale opens", "People get in by a fair rule, not by who refreshes most"]
+  },
+  "estimates": [
+    {"label": "Arrivals at opening", "value": "about 33,000 per second", "how": "2M people in the first 60 seconds"},
+    {"label": "Shoppers let in", "value": "about 4,000 at a time", "how": "500 per minute x 8 minutes each"},
+    {"label": "Seats sold", "value": "about 625 per minute", "how": "500 shoppers x 50% buy x 2.5 seats each"},
+    {"label": "Time to sell out", "value": "about 80 minutes", "how": "50,000 seats / 625 per minute"},
+    {"label": "Queue checks", "value": "about 200,000 per second", "how": "2M waiting / one check every 10 seconds. Everyone can share one cached answer."}
+  ],
+  "api": [
+    {"method": "POST", "path": "/events/{id}/queue", "does": "Joins the line and returns a number"},
+    {"method": "GET", "path": "/events/{id}/now-serving", "does": "Returns the highest number allowed in. The same for everyone, so it can be cached."},
+    {"method": "GET", "path": "/events/{id}/seats", "does": "Returns the seat map"},
+    {"method": "POST", "path": "/holds", "does": "Holds up to 6 seats, or fails if any is taken"},
+    {"method": "POST", "path": "/holds/{id}/pay", "does": "Pays and turns the hold into tickets"}
+  ],
+  "dataModel": [
+    {"name": "seats", "fields": ["event_id + seat_id (key)", "status: free, held, sold", "held_by", "hold_expires_at"], "note": "One row per seat. This table alone decides who gets a seat."},
+    {"name": "orders", "fields": ["order_id (key)", "user_id", "seat_ids", "amount", "status", "payment_ref"], "note": "Created together with the hold, so a crash never leaves a payment without an order."},
+    {"name": "queue", "fields": ["event_id", "user_id", "number", "joined_at"], "note": "Kept in memory. The number decides the turn."}
+  ],
+  "nodes": [
+    {"id": "fan", "kind": "client", "label": "Fan's browser", "col": 0, "row": 1, "what": "Waits in line, picks seats, and pays before the timer runs out.", "why": "It is where 2 million people press the same button.", "fails": "The hold and the place in line are kept on the server, so a reload continues where it was.", "alternatives": [{"name": "Phone app", "tradeoff": "Can send a push when it is your turn."}]},
+    {"id": "room", "kind": "rate-limiter", "label": "Waiting room", "col": 1, "row": 1, "what": "Gives everyone a number and lets a steady flow of people through with a signed pass.", "why": "The booking part can serve thousands at once, not millions. This keeps the crowd outside.", "fails": "Keep the door closed until it is back. Letting everyone in would take down booking.", "alternatives": [{"name": "Rate limit and return errors", "tradeoff": "Simple, but people who refresh the fastest win."}, {"name": "Autoscale everything", "tradeoff": "Cannot help. All of them want the same 50,000 rows."}]},
+    {"id": "line", "kind": "cache", "label": "Queue state", "col": 1, "row": 0, "what": "Stores numbers in line and the number now being served.", "why": "Joining is one atomic counter step, which memory handles 33,000 times a second.", "fails": "A replica takes over. Numbers are also signed and stored in the browser, so nobody loses their place.", "alternatives": [{"name": "Database table", "tradeoff": "Durable, but slower at the moment of the rush."}]},
+    {"id": "booking", "kind": "service", "label": "Booking service", "col": 2, "row": 1, "what": "Checks the pass, holds seats, takes payment, and confirms the order.", "why": "It runs the steps in an order that is safe to stop at any point.", "fails": "Another copy continues, since every step is saved in the database.", "alternatives": [{"name": "Separate services for holds and orders", "tradeoff": "Cleaner ownership, but selling a seat then spans two databases."}]},
+    {"id": "map", "kind": "cache", "label": "Seat map", "col": 2, "row": 0, "what": "A copy of which seats are free, refreshed every second or so.", "why": "Shoppers look at the map far more often than they book.", "fails": "Read from the database at a lower rate, or show only sections with free seats.", "alternatives": [{"name": "Push live changes to browsers", "tradeoff": "Fewer clicks on taken seats, but thousands of open connections."}]},
+    {"id": "seatdb", "kind": "sql-db", "label": "Seats and orders", "col": 3, "row": 1, "what": "The only source of truth. It changes a seat from free to held only if it is still free.", "why": "Two people will click the same seat at the same moment, and exactly one may win.", "fails": "A synchronous replica takes over. Sales stop for seconds, which is better than selling a seat twice.", "alternatives": [{"name": "Locks in Redis with an expiry", "tradeoff": "Very fast, but a failover can lose a lock, so the database must check again anyway."}]},
+    {"id": "expirer", "kind": "scheduler", "label": "Hold cleaner", "col": 4, "row": 0, "what": "Every few seconds, frees seats whose hold ran out.", "why": "Half the people who hold seats never pay.", "fails": "Holds still end on time, because the booking service checks the expiry itself. The map just shows some seats as taken.", "alternatives": [{"name": "A delayed message per hold", "tradeoff": "Frees each seat exactly on time, but needs a queue with delays."}]},
+    {"id": "pay", "kind": "external", "label": "Payment provider", "col": 2, "row": 2, "what": "Reserves the money, then collects it once the seats are confirmed.", "why": "Card payments need a licensed company.", "fails": "Extend open holds by a few minutes and tell buyers. Seats are not lost.", "alternatives": [{"name": "Several providers", "tradeoff": "One can fail without stopping a sale, but there is more to integrate."}]},
+    {"id": "orders", "kind": "queue", "label": "Paid orders", "col": 3, "row": 2, "what": "Lists orders that need tickets and an email.", "why": "The buyer needs a yes right after paying. Making tickets can take a bit longer.", "fails": "Orders are safe in the database, and a job adds any that were missed.", "alternatives": [{"name": "Make tickets before answering", "tradeoff": "One less part, but a slow email service makes the payment page hang."}]},
+    {"id": "issuer", "kind": "worker", "label": "Ticket issuer", "col": 4, "row": 2, "what": "Creates a ticket with a unique code for each seat and sends it.", "why": "It can retry quietly without the buyer noticing.", "fails": "The order returns to the queue. Codes are made from the order, so a repeat gives the same tickets.", "alternatives": [{"name": "Create tickets on the day of the event", "tradeoff": "Makes resale fraud harder, but buyers worry when nothing arrives."}]},
+    {"id": "mail", "kind": "external", "label": "Email provider", "col": 5, "row": 2, "what": "Delivers tickets and receipts.", "why": "Getting email into inboxes is its own job.", "fails": "Tickets are also in the buyer's account. Emails go out later.", "alternatives": [{"name": "Tickets only in the app", "tradeoff": "Nothing to deliver, but everyone needs the app."}]}
+  ],
+  "edges": [
+    {"from": "fan", "to": "room", "label": "join, then enter"},
+    {"from": "room", "to": "line", "label": "number, now serving"},
+    {"from": "room", "to": "booking", "label": "with a pass"},
+    {"from": "booking", "to": "map", "label": "free seats"},
+    {"from": "booking", "to": "seatdb", "label": "hold and sell"},
+    {"from": "seatdb", "to": "map", "label": "refresh"},
+    {"from": "expirer", "to": "seatdb", "label": "free old holds"},
+    {"from": "booking", "to": "pay", "label": "reserve, collect"},
+    {"from": "booking", "to": "orders", "label": "paid order"},
+    {"from": "orders", "to": "issuer", "label": "next order"},
+    {"from": "issuer", "to": "mail", "label": "send tickets"}
+  ],
+  "flows": [
+    {"id": "wait", "title": "Wait in line", "steps": [
+      {"from": "fan", "to": "room", "text": "The fan arrives when the sale opens and joins."},
+      {"from": "room", "to": "line", "text": "A counter goes up by one, and the fan is number 48,210."},
+      {"from": "room", "to": "fan", "text": "The page shows the place in line and checks back every 10 seconds."},
+      {"from": "room", "to": "line", "text": "Each minute, the number now being served goes up by 500."},
+      {"from": "fan", "to": "room", "text": "The fan's number has come up."},
+      {"from": "room", "to": "fan", "text": "The browser gets a signed pass that is valid for a limited time."}
+    ]},
+    {"id": "buy", "title": "Hold and pay", "steps": [
+      {"from": "fan", "to": "room", "text": "The fan opens the seat map, with the pass."},
+      {"from": "room", "to": "booking", "text": "The pass is valid, so the request goes through."},
+      {"from": "booking", "to": "map", "text": "The map comes from the cache."},
+      {"from": "booking", "to": "seatdb", "text": "The fan picks two seats. One transaction holds both, but only if both are free."},
+      {"from": "booking", "to": "pay", "text": "The provider reserves the money."},
+      {"from": "booking", "to": "seatdb", "text": "The seats change from held to sold, only if this fan's hold is still valid."},
+      {"from": "booking", "to": "pay", "text": "Now the money is collected."},
+      {"from": "booking", "to": "orders", "text": "The order goes to the queue."},
+      {"from": "orders", "to": "issuer", "text": "A worker makes the tickets."},
+      {"from": "issuer", "to": "mail", "text": "The tickets are on their way."}
+    ]},
+    {"id": "expire", "title": "The buyer walks away", "steps": [
+      {"from": "expirer", "to": "seatdb", "text": "The cleaner finds a hold that ran out and frees the seats."},
+      {"from": "seatdb", "to": "map", "text": "They show as free again within a second or two."},
+      {"from": "booking", "to": "seatdb", "text": "The next buyer can hold them."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "One seat, two buyers", "body": "Both requests run: change this seat to held where it is free. The database handles changes to one row one after another. The first changes one row. The second finds the seat is no longer free and changes nothing, so that buyer is told it was taken. When holding several seats, lock them in the same order every time so two buyers cannot block each other forever."},
+    {"title": "Pay first or book first?", "body": "If you collect the money and then fail to get the seat, you owe a refund. If you give the seat and then the payment fails, the seat was wasted. So do it in three steps: reserve the money, mark the seat as sold, collect the money. If the second step fails, release the reservation and no money has moved."},
+    {"title": "A fair line", "body": "Numbers by arrival reward fast connections and bots. A fairer way: let people gather before the sale, then give everyone who is already there a random number. Later arrivals line up behind them. Tie each number to an account, and limit seats per account."},
+    {"title": "Seats without numbers", "body": "For standing tickets there is one counter instead of many rows, and everyone wants to change it at once. Split it into, say, 20 counters of 500 tickets each. Each buyer takes from one of them, and tries another if it is empty."}
+  ],
+  "tradeoffs": [
+    {"choice": "Waiting room", "instead": "Letting everyone in", "because": "Everyone wants the same rows, so more servers cannot help. A steady flow keeps the site working."},
+    {"choice": "Holds with an expiry", "instead": "Locking the row until payment", "because": "A database lock held for 8 minutes would block everything. A time in the row does not."},
+    {"choice": "SQL transactions", "instead": "Eventual consistency", "because": "Two valid tickets for one seat is a failure at the door that no cleanup can fix."}
+  ],
+  "terms": [
+    {"term": "Hold", "meaning": "A temporary claim on a seat that ends by itself."},
+    {"term": "Conditional update", "meaning": "A change that applies only if the row still has the expected value."},
+    {"term": "Contention", "meaning": "Many requests competing for the same piece of data."},
+    {"term": "Authorize", "meaning": "The bank sets money aside without moving it yet."}
+  ],
+  "practice": {
+    "prompt": "Design ticket sales for a stadium with 50,000 numbered seats. Two million people arrive in the first minute. Nobody may get a seat that was sold to someone else, buyers get 8 minutes to pay, and the site must stay up.",
+    "hints": ["Would ten times more servers help when everyone wants the same seats?", "Two people click the same seat in the same millisecond. Which part decides?", "A buyer closes the tab. How does the seat come back?", "In what order do you take the money and give the seat, so that a crash hurts nobody?"],
+    "distractors": [
+      {"id": "x-nosql", "kind": "nosql-db", "label": "Eventually consistent seat store", "whyNot": "Two replicas could each sell the same seat before they compare notes."},
+      {"id": "x-holdq", "kind": "stream", "label": "Booking request stream", "whyNot": "The buyer needs to know now if the seat is theirs. Processing it later leaves them guessing."},
+      {"id": "x-search", "kind": "search-index", "label": "Search index", "whyNot": "Seats are picked from a map of one event. There is nothing to search."}
+    ],
+    "optionalNodes": ["map", "mail"],
+    "acceptedEdges": [
+      {"from": "fan", "to": "booking", "note": "Fine once the fan has a pass."},
+      {"from": "expirer", "to": "map", "note": "Fine if the cleaner updates the map too."},
+      {"from": "seatdb", "to": "orders", "note": "Fine, and safer. This is the outbox pattern."},
+      {"from": "issuer", "to": "seatdb", "note": "Fine for saving the ticket codes."},
+      {"from": "pay", "to": "orders", "note": "Fine if a payment webhook starts the ticket step."}
+    ]
+  },
+  "sources": [
+    {"title": "AWS: Build a virtual waiting room with DynamoDB and Lambda at SeatGeek", "url": "https://aws.amazon.com/blogs/architecture/build-a-virtual-waiting-room-with-amazon-dynamodb-and-aws-lambda-at-seatgeek"},
+    {"title": "PostgreSQL: Explicit locking", "url": "https://www.postgresql.org/docs/current/explicit-locking.html"},
+    {"title": "InfoQ: How SeatGeek handles high demand ticket on-sales (talk)", "url": "https://www.infoq.com/presentations/ticketing-system-virtual-waiting-room/"}
+  ]
+}

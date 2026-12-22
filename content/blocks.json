@@ -1,0 +1,761 @@
+[
+  {
+    "id": "api-styles",
+    "title": "API styles",
+    "group": "networking",
+    "summary": "How programs ask each other for things: REST, GraphQL, gRPC, and webhooks.",
+    "how": "REST gives each thing a URL and uses HTTP methods on it. GraphQL has one endpoint where the client lists exactly the fields it wants. gRPC calls functions on another service using a shared schema and a compact binary format over HTTP/2. Webhooks turn it around: you register a URL, and the other side calls you when something happens.",
+    "whenToUse": [
+      "REST for public APIs and most web apps. It is easy to cache and everyone knows it.",
+      "GraphQL when many different screens need different slices of the same data",
+      "gRPC between your own services, or when you need streaming in both directions",
+      "Webhooks when you wait for events in someone else's system"
+    ],
+    "pitfalls": [
+      "GraphQL can run one query for a list and then one more per item (the N+1 problem). Batch the lookups.",
+      "Browsers cannot call gRPC directly without a proxy such as gRPC-Web",
+      "Webhooks can arrive twice, late, or out of order. Verify the signature, answer fast, and process later.",
+      "Removing or renaming a field breaks clients you do not control. Add fields instead."
+    ],
+    "options": [
+      {"name": "REST", "tradeoff": "Simple and cacheable, but clients often get too much data or need several calls."},
+      {"name": "GraphQL", "tradeoff": "One flexible call, but caching and limiting expensive queries are up to you."},
+      {"name": "gRPC", "tradeoff": "Fast and typed, but harder to debug by hand and awkward in browsers."},
+      {"name": "Webhooks", "tradeoff": "No polling, but you need a public endpoint and must handle repeats."}
+    ],
+    "kinds": ["client", "service", "external"],
+    "simulation": null,
+    "sources": [
+      {"title": "gRPC: Introduction", "url": "https://grpc.io/docs/what-is-grpc/introduction/"},
+      {"title": "GraphQL: Performance", "url": "https://graphql.org/learn/performance"},
+      {"title": "Stripe docs: Webhooks", "url": "https://docs.stripe.com/webhooks"}
+    ]
+  },
+  {
+    "id": "dns-cdn",
+    "title": "DNS and CDN",
+    "group": "networking",
+    "summary": "DNS finds the address for a name. A CDN answers from a server close to the user.",
+    "how": "A browser asks DNS for the address behind a name, and the answer is cached for a set time (the TTL). With a CDN, that address leads to a nearby edge server. If the edge has a fresh copy, it answers right away. If not, it fetches from your server, called the origin, and keeps a copy for the next person.",
+    "whenToUse": [
+      "Images, scripts, video, and anything else that is the same for many people",
+      "Users far from your servers",
+      "Taking load and traffic spikes off your origin"
+    ],
+    "pitfalls": [
+      "Never let a shared cache store a private page. Set Cache-Control headers on purpose.",
+      "Clearing a cached file takes time to reach every edge. Put a hash in the file name so that each version has a new URL.",
+      "DNS changes are slow, because others cache the old answer until its TTL runs out"
+    ],
+    "options": [
+      {"name": "Fill on first request", "tradeoff": "No setup, but the first visitor in each area waits."},
+      {"name": "Push files ahead of time", "tradeoff": "No slow first visit, but you must know what will be popular."},
+      {"name": "Route by location in DNS", "tradeoff": "Works for any traffic, but switches slowly when a region fails."},
+      {"name": "Anycast", "tradeoff": "One address everywhere and quick failover, but you need a network provider that offers it."}
+    ],
+    "kinds": ["dns", "cdn"],
+    "simulation": null,
+    "sources": [
+      {"title": "Cloudflare: What is a CDN?", "url": "https://www.cloudflare.com/learning/cdn/what-is-a-cdn/"},
+      {"title": "Cloudflare: What is DNS?", "url": "https://cloudflare.com/learning/dns"}
+    ]
+  },
+  {
+    "id": "load-balancing",
+    "title": "Load balancing",
+    "group": "networking",
+    "summary": "Spread requests over several servers and skip the ones that are broken.",
+    "how": "A load balancer sits in front of a group of servers and picks one for each request. It checks their health all the time and stops using any that fail. Layer 4 balancers forward connections without looking inside. Layer 7 balancers read the HTTP request, so they can route by path or header.",
+    "whenToUse": [
+      "Any service that runs more than one copy",
+      "Deploying without downtime: take a server out, update it, put it back",
+      "Requests that differ a lot in cost (use least connections)"
+    ],
+    "pitfalls": [
+      "The balancer itself can fail. Run two, or use a managed one.",
+      "A health check that also tests the database can mark every server as broken at once",
+      "A server that fails instantly looks idle, so least connections may send it everything",
+      "Long-lived connections do not move to new servers by themselves"
+    ],
+    "options": [
+      {"name": "Round robin", "tradeoff": "Dead simple. Works well when requests cost about the same."},
+      {"name": "Least connections", "tradeoff": "Adapts to slow requests, but must track open connections."},
+      {"name": "Hash of a key", "tradeoff": "The same user or item goes to the same server, but popular keys cause uneven load."},
+      {"name": "Two random choices", "tradeoff": "Pick two at random and use the less busy one. Close to the best result with very little knowledge."}
+    ],
+    "kinds": ["load-balancer"],
+    "simulation": "load-balancer",
+    "sources": [
+      {"title": "NGINX: HTTP load balancing", "url": "https://docs.nginx.com/nginx/admin-guide/load-balancer/http-load-balancer/"},
+      {"title": "NGINX: HTTP health checks", "url": "https://docs.nginx.com/nginx/admin-guide/load-balancer/http-health-check/"}
+    ]
+  },
+  {
+    "id": "api-gateway",
+    "title": "API gateway",
+    "group": "networking",
+    "summary": "One front door for many services that handles the work they all share.",
+    "how": "Clients talk to a single address. The gateway checks who they are, applies rate limits, and routes each request to the right service. It can also combine several internal calls into one answer. Services behind it can be split or moved without clients noticing.",
+    "whenToUse": [
+      "Many services behind one public API",
+      "The same login, limits, and logging for all of them",
+      "Different clients that need different versions of an API"
+    ],
+    "pitfalls": [
+      "Business logic creeps in and turns it into one big program that every team must change",
+      "It adds a hop and can take everything down, so run several copies",
+      "Services should still check permissions. Being inside the network is not proof."
+    ],
+    "options": [
+      {"name": "Managed gateway", "tradeoff": "Nothing to run, but you pay per request and accept its limits."},
+      {"name": "Self-hosted, such as Envoy or Kong", "tradeoff": "Full control, and one more critical system to operate."},
+      {"name": "Backend for frontend", "tradeoff": "One small gateway per client type. A better fit for each, with some repeated code."},
+      {"name": "No gateway", "tradeoff": "Right for one or two services. A load balancer is enough."}
+    ],
+    "kinds": ["api-gateway"],
+    "simulation": null,
+    "sources": [
+      {"title": "Azure Architecture Center: API gateways", "url": "https://learn.microsoft.com/en-us/azure/architecture/microservices/design/gateway"},
+      {"title": "Azure: Backends for frontends", "url": "https://learn.microsoft.com/en-us/azure/architecture/patterns/backends-for-frontends"}
+    ]
+  },
+  {
+    "id": "auth",
+    "title": "Authentication and authorization",
+    "group": "networking",
+    "summary": "First prove who is asking, then decide what they may do.",
+    "how": "Authentication happens at login. After that, each request carries proof. A session cookie holds a random ID that the server looks up. A signed token (JWT) holds the facts itself, so any service can check it without a lookup. OAuth 2.0 lets a user give an app limited access without sharing a password, and OpenID Connect adds login on top. Authorization is a separate check on every request: may this user do this to that item?",
+    "whenToUse": [
+      "Session cookies for a normal web app with one backend",
+      "Short-lived signed tokens when many services must check identity",
+      "OAuth 2.0 when other apps act for your users, or when you log in through someone else"
+    ],
+    "pitfalls": [
+      "A signed token stays valid until it expires, even after logout. Keep it to minutes and use refresh tokens.",
+      "Checking only that someone is logged in. Also check that this order belongs to them.",
+      "Writing your own login or crypto. Use a well-known library or provider."
+    ],
+    "options": [
+      {"name": "Server sessions", "tradeoff": "Easy to end at any moment, but every request needs a lookup."},
+      {"name": "Signed tokens", "tradeoff": "No lookup, but hard to cancel early."},
+      {"name": "Roles (RBAC)", "tradeoff": "Easy to understand, but gets messy with many exceptions."},
+      {"name": "Rules on attributes or relations", "tradeoff": "Fits sharing and teams, but is harder to test and explain."}
+    ],
+    "kinds": ["auth"],
+    "simulation": null,
+    "sources": [
+      {"title": "RFC 9700: Best current practice for OAuth 2.0 security", "url": "https://www.rfc-editor.org/info/rfc9700"}
+    ]
+  },
+  {
+    "id": "rate-limiting",
+    "title": "Rate limiting",
+    "group": "reliability",
+    "summary": "Limit how much each client can ask for, so one cannot spoil it for everyone.",
+    "how": "Each client has a counter. In a token bucket, tokens refill at a steady rate up to a maximum, and each request takes one. An empty bucket means the request is refused with status 429. When there are many servers, the counters live in a shared store and are updated in one atomic step.",
+    "whenToUse": [
+      "Public APIs and anything that costs money per call",
+      "Login and password reset pages",
+      "Protecting a slow dependency from your own traffic"
+    ],
+    "pitfalls": [
+      "Counting on each server separately, so the real limit grows with every server you add",
+      "Reading and then writing the counter in two steps, which lets extra requests slip through",
+      "No Retry-After header, so clients try again at once and make it worse",
+      "Deciding too late whether to let requests in when the counter store is down"
+    ],
+    "options": [
+      {"name": "Token bucket", "tradeoff": "Allows short bursts and holds the average. A good default."},
+      {"name": "Leaky bucket", "tradeoff": "Smooth output at a fixed rate, but bursts have to wait."},
+      {"name": "Fixed window", "tradeoff": "One counter, but up to double the limit can pass around a reset."},
+      {"name": "Sliding window", "tradeoff": "No jump at the reset, with slightly more to store or a small error."}
+    ],
+    "kinds": ["rate-limiter"],
+    "simulation": "rate-limiter",
+    "sources": [
+      {"title": "Stripe: Scaling your API with rate limiters", "url": "https://stripe.com/blog/rate-limiters"},
+      {"title": "Cloudflare: Counting things, a lot of different things", "url": "https://blog.cloudflare.com/counting-things-a-lot-of-different-things/"}
+    ]
+  },
+  {
+    "id": "realtime",
+    "title": "Realtime connections",
+    "group": "networking",
+    "summary": "Get news to the user without making them refresh: polling, SSE, and WebSockets.",
+    "how": "With polling, the client asks again on a timer. With long polling, the server holds the request open until there is news. Server-sent events (SSE) keep one HTTP response open and stream events down it. A WebSocket turns the connection into a two-way channel where either side can send at any time.",
+    "whenToUse": [
+      "Polling when updates are rare or a delay of 30 seconds is fine",
+      "SSE for one-way feeds: progress, live scores, words from a language model",
+      "WebSockets for chat, games, and shared editing"
+    ],
+    "pitfalls": [
+      "Open connections tie a user to one server. You need a way to find which server holds whom.",
+      "When a server restarts, all its clients reconnect at once. Add a random delay.",
+      "Proxies close quiet connections. Send a small heartbeat.",
+      "Over HTTP/1.1, browsers allow about 6 connections per site, and each SSE stream uses one",
+      "A slow client makes messages pile up in memory. Drop or merge old ones."
+    ],
+    "options": [
+      {"name": "Polling", "tradeoff": "Works everywhere, but wastes requests and is always a bit late."},
+      {"name": "Long polling", "tradeoff": "Faster than polling with the same tools, with a new request for each message."},
+      {"name": "SSE", "tradeoff": "Plain HTTP with automatic reconnect, but only from server to client."},
+      {"name": "WebSocket", "tradeoff": "Two-way and low overhead, but you handle reconnects and scaling yourself."}
+    ],
+    "kinds": ["websocket"],
+    "simulation": null,
+    "sources": [
+      {"title": "MDN: The WebSocket API", "url": "https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API"},
+      {"title": "MDN: Using server-sent events", "url": "https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events"},
+      {"title": "Uber: Real-time push platform", "url": "https://www.uber.com/en/blog/real-time-push-platform/"}
+    ]
+  },
+  {
+    "id": "scaling-services",
+    "title": "Stateless services and workers",
+    "group": "compute",
+    "summary": "Run many identical copies of a program, and move slow work out of the request.",
+    "how": "A stateless service keeps nothing between requests. Sessions, files, and data live elsewhere, so any copy can answer any request, and adding capacity means adding copies. Work that takes longer than a user should wait goes to workers, which take jobs from a queue. A scheduler starts jobs at set times.",
+    "whenToUse": [
+      "Traffic that rises and falls during the day",
+      "Slow jobs such as sending email, resizing images, or building reports",
+      "Regular jobs: cleanup, billing, daily summaries"
+    ],
+    "pitfalls": [
+      "State hidden in memory or on local disk, which works until there are two copies",
+      "More app servers do not help if the database is the slow part",
+      "A scheduled job on every copy runs once per copy. Use a lock or a separate scheduler.",
+      "A job can run twice after a crash, so it must be safe to repeat"
+    ],
+    "options": [
+      {"name": "Bigger machine", "tradeoff": "No code changes, but there is a ceiling and a single point of failure."},
+      {"name": "More machines", "tradeoff": "Nearly unlimited, but needs a load balancer and no local state."},
+      {"name": "Serverless functions", "tradeoff": "Scale to zero and up fast, with slow first starts and time limits."},
+      {"name": "One larger program", "tradeoff": "Easier to build and debug than many small services. Split it when teams or load need it."}
+    ],
+    "kinds": ["service", "worker", "scheduler"],
+    "simulation": null,
+    "sources": [
+      {"title": "Azure Architecture Center: Microservices style", "url": "https://learn.microsoft.com/en-us/azure/architecture/guide/architecture-styles/microservices"},
+      {"title": "Azure: Design for self-healing", "url": "https://learn.microsoft.com/en-us/azure/architecture/guide/design-principles/self-healing"}
+    ]
+  },
+  {
+    "id": "caching",
+    "title": "Caching",
+    "group": "data",
+    "summary": "Keep a copy of data you need often in a faster place.",
+    "how": "The usual pattern is cache-aside. Look in the cache first. If the data is there (a hit), use it. If not (a miss), read the database, store a copy with a time limit, and return it. When data changes, write to the database and delete the cached copy. When memory is full, the cache drops something, often what was used least recently.",
+    "whenToUse": [
+      "The same data is read far more often than it changes",
+      "Results that are expensive to compute",
+      "A little staleness does no harm"
+    ],
+    "pitfalls": [
+      "A popular key expires and thousands of requests hit the database at once. Let one request refill it while the others wait.",
+      "Many keys written together expire together. Add some randomness to the time limit.",
+      "The database can no longer cope without the cache. Test what happens when it is empty.",
+      "Updating the cached copy instead of deleting it, which can leave an old value in place after a race"
+    ],
+    "options": [
+      {"name": "Cache-aside", "tradeoff": "Simple, and the cache can fail safely. The first read is slow."},
+      {"name": "Write-through", "tradeoff": "Copies are always fresh, but each write takes longer."},
+      {"name": "Write-back", "tradeoff": "Very fast writes, but data is lost if the cache dies first."},
+      {"name": "Evict least recently used", "tradeoff": "A good default, though one big scan can push out popular items."},
+      {"name": "Evict least frequently used", "tradeoff": "Keeps steady favorites, but reacts slowly to new ones."}
+    ],
+    "kinds": ["cache"],
+    "simulation": "cache",
+    "sources": [
+      {"title": "Nishtala et al.: Scaling Memcache at Facebook", "url": "https://www.usenix.org/conference/nsdi13/scaling-memcache-facebook"},
+      {"title": "Redis: Key eviction", "url": "https://redis.io/docs/latest/develop/reference/eviction/"}
+    ]
+  },
+  {
+    "id": "sql-nosql",
+    "title": "SQL and NoSQL databases",
+    "group": "data",
+    "summary": "Choose a database by how you will read and write the data.",
+    "how": "SQL databases store rows in tables with a fixed schema. They join tables and change several rows in one transaction. NoSQL is a group of different designs. Key-value stores look up by one key. Document stores hold JSON-like records. Wide-column stores keep sorted rows under a partition key. Most of them drop joins and some guarantees to spread easily over many machines.",
+    "whenToUse": [
+      "SQL by default: related data, transactions, and questions you cannot predict",
+      "Key-value for huge volumes of lookups by ID, such as sessions or carts",
+      "Wide-column for heavy writes that are read as a range, such as messages in a chat",
+      "Document for records whose fields vary a lot"
+    ],
+    "pitfalls": [
+      "Choosing NoSQL for scale you do not have. One SQL server handles thousands of writes a second.",
+      "In most NoSQL stores you design tables for each query, and a new question may need a new copy of the data",
+      "A bad partition key, such as today's date, sends all traffic to one machine",
+      "No schema in the database means the schema is in your code, in every version"
+    ],
+    "options": [
+      {"name": "Relational (PostgreSQL, MySQL)", "tradeoff": "Flexible queries and strong guarantees, but splitting it over machines takes work."},
+      {"name": "Key-value (DynamoDB, Redis)", "tradeoff": "Fast and easy to grow, but you can only ask by key."},
+      {"name": "Document (MongoDB)", "tradeoff": "Matches objects in code, but relations between documents are awkward."},
+      {"name": "Wide-column (Cassandra)", "tradeoff": "Handles huge write loads, but queries must follow the partition key."},
+      {"name": "Distributed SQL (Spanner, CockroachDB)", "tradeoff": "SQL and scale together, with slower writes and higher cost."}
+    ],
+    "kinds": ["sql-db", "nosql-db"],
+    "simulation": null,
+    "sources": [
+      {"title": "Amazon DynamoDB: NoSQL design", "url": "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-general-nosql-design.html"},
+      {"title": "Discord: How Discord stores trillions of messages", "url": "https://discord.com/blog/how-discord-stores-trillions-of-messages"}
+    ]
+  },
+  {
+    "id": "indexing",
+    "title": "Database indexes",
+    "group": "data",
+    "summary": "A sorted extra copy of some columns, so the database can find rows without reading them all.",
+    "how": "Most indexes are B-trees: wide, shallow trees of sorted values that point to rows. Finding one row among a hundred million takes about four or five steps. An index on several columns is sorted by the first, then the second, like a phone book by last name and then first name. It helps if you search by last name, and much less if you only know the first name.",
+    "whenToUse": [
+      "Columns you filter, join, or sort by often",
+      "Keeping values unique, such as email addresses",
+      "Queries that EXPLAIN shows are reading the whole table"
+    ],
+    "pitfalls": [
+      "Each index slows down every insert and takes space",
+      "Wrong column order. Put columns compared with = first, and ranges last.",
+      "Wrapping a column in a function, such as lower(email), skips a plain index on it",
+      "An index on a column with few different values rarely helps"
+    ],
+    "options": [
+      {"name": "B-tree", "tradeoff": "Equality, ranges, and sorting. The default."},
+      {"name": "Hash", "tradeoff": "Equality only, with little benefit over a B-tree in most cases."},
+      {"name": "Covering index", "tradeoff": "Holds every column the query needs, so the table is not read, but is larger."},
+      {"name": "Partial index", "tradeoff": "Covers only some rows, such as open orders. Small and fast, for just that query."},
+      {"name": "Inverted index (GIN)", "tradeoff": "For words in text or keys in JSON, with slower writes."}
+    ],
+    "kinds": ["sql-db", "nosql-db"],
+    "simulation": null,
+    "sources": [
+      {"title": "PostgreSQL: Multicolumn indexes", "url": "https://www.postgresql.org/docs/current/indexes-multicolumn.html"}
+    ]
+  },
+  {
+    "id": "replication",
+    "title": "Replication",
+    "group": "data",
+    "summary": "Keep copies of the same data on several machines, to survive failures and serve more reads.",
+    "how": "In the common setup, all writes go to one leader, which sends its changes to followers. Reads can go to any of them. If the leader waits for a follower before confirming a write, that is synchronous: safe but slower. If it does not wait, that is asynchronous: fast, but the last few writes can be lost when the leader dies. When it does, a follower is promoted.",
+    "whenToUse": [
+      "The database must survive losing a machine or a building",
+      "Reads are more than one server can handle",
+      "Users on several continents need fast reads"
+    ],
+    "pitfalls": [
+      "A user saves something, reads from a follower that is behind, and does not see it. Send that user to the leader for a few seconds.",
+      "Two machines both believe they are the leader and accept different writes (split brain)",
+      "Copies are not backups. A mistaken delete is copied too.",
+      "Followers do not add write capacity. For that you need sharding."
+    ],
+    "options": [
+      {"name": "One leader, asynchronous", "tradeoff": "Fast writes, but a crash can lose the latest ones."},
+      {"name": "One leader, synchronous", "tradeoff": "No loss, but each write waits, and a dead follower can block writes."},
+      {"name": "Several leaders", "tradeoff": "Local writes in each region, but conflicts must be resolved."},
+      {"name": "No leader, with a quorum", "tradeoff": "Stays up when machines fail. Reads and writes must reach enough copies, and conflicts can still happen."}
+    ],
+    "kinds": ["sql-db", "nosql-db"],
+    "simulation": "replication",
+    "sources": [
+      {"title": "PostgreSQL: Log-shipping standby servers", "url": "https://www.postgresql.org/docs/current/warm-standby.html"},
+      {"title": "PostgreSQL: High availability and replication", "url": "https://www.postgresql.org/docs/current/high-availability.html"}
+    ]
+  },
+  {
+    "id": "sharding",
+    "title": "Sharding and consistent hashing",
+    "group": "data",
+    "summary": "Split data over machines so that each one holds and serves only a part.",
+    "how": "A shard key decides where a row goes. The simple way, hash(key) mod N, moves almost every row when N changes. Consistent hashing places machines and keys on a ring, and each key belongs to the next machine along it. Adding one machine to ten moves only about 1/11 of the keys. Each machine gets many points on the ring, called virtual nodes, to even out the load.",
+    "whenToUse": [
+      "Data or writes no longer fit on the largest machine you want to pay for",
+      "Caches spread over many machines",
+      "Keeping each customer's or region's data separate"
+    ],
+    "pitfalls": [
+      "Queries without the shard key must ask every shard",
+      "Transactions and joins across shards are slow or impossible",
+      "One famous user can overload a shard. Even hashing does not fix a single hot key.",
+      "Sharding too early. Try indexes, caching, replicas, and a bigger machine first."
+    ],
+    "options": [
+      {"name": "By range", "tradeoff": "Range queries stay on one shard, but new data often piles up at the end."},
+      {"name": "By hash", "tradeoff": "Even spread, but ranges are scattered."},
+      {"name": "Consistent hashing", "tradeoff": "Little data moves when machines change, with a bit more logic."},
+      {"name": "Lookup table", "tradeoff": "Put any key anywhere, but the table must always be available."}
+    ],
+    "kinds": ["nosql-db", "sql-db", "cache"],
+    "simulation": "consistent-hashing",
+    "sources": [
+      {"title": "DeCandia et al.: Dynamo, Amazon's highly available key-value store", "url": "https://www.cs.princeton.edu/courses/archive/fall15/cos518/papers/dynamo.pdf"},
+      {"title": "Slack: Real-time messaging", "url": "https://slack.engineering/real-time-messaging/"}
+    ]
+  },
+  {
+    "id": "object-storage",
+    "title": "Object storage",
+    "group": "data",
+    "summary": "Cheap, very durable storage for files of any size, reached over HTTP.",
+    "how": "You store a file under a name and get it back by that name. The service keeps several copies or coded pieces on different machines. Files are replaced as a whole, not edited in place. Large files are uploaded in parts, at the same time, and a failed part is sent again alone. A signed URL lets a browser upload or download one file directly for a short time.",
+    "whenToUse": [
+      "Images, video, backups, logs, and training data",
+      "Files that users upload",
+      "Anything of more than about a megabyte that does not need queries"
+    ],
+    "pitfalls": [
+      "Making a bucket public by accident. Keep it private and hand out signed URLs.",
+      "Sending every upload through your API servers",
+      "Parts of unfinished uploads cost money until you delete them. Set a rule for that.",
+      "Using it like a database: listing millions of names to find one is slow"
+    ],
+    "options": [
+      {"name": "Object storage", "tradeoff": "Cheap and endless, but each request takes tens of milliseconds."},
+      {"name": "Block storage", "tradeoff": "Fast disk for one server, such as for a database. Costs more."},
+      {"name": "Shared file system", "tradeoff": "Works with normal file tools on many servers. Costs more and has its own limits."},
+      {"name": "Archive tier", "tradeoff": "Cheapest, but getting a file back can take hours."}
+    ],
+    "kinds": ["object-storage"],
+    "simulation": null,
+    "sources": [
+      {"title": "Amazon S3: Presigned URLs", "url": "https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html"},
+      {"title": "AWS: Uploading large objects with multipart upload", "url": "https://aws.amazon.com/blogs/compute/uploading-large-objects-to-amazon-s3-using-multipart-upload-and-transfer-acceleration"},
+      {"title": "Amazon S3: Consistency", "url": "https://aws.amazon.com/s3/consistency/"}
+    ]
+  },
+  {
+    "id": "search-indexes",
+    "title": "Search indexes",
+    "group": "data",
+    "summary": "Find text by the words in it, with the best matches first.",
+    "how": "A search engine builds an inverted index: for each word, a list of the documents that contain it. Text is first split into words, set to lowercase, and often cut to its stem, so 'running' matches 'run'. To answer a query, it combines the lists and scores each document. A common score, BM25, gives more weight to rare words and to words that repeat in a short text.",
+    "whenToUse": [
+      "Search boxes over products, articles, or messages",
+      "Searching logs",
+      "Filters with counts next to results"
+    ],
+    "pitfalls": [
+      "Using it as the main database. Keep the originals elsewhere and be able to rebuild the index.",
+      "Expecting new data right away. It usually shows up after about a second.",
+      "Changing how text is split means rebuilding the whole index",
+      "Matching words only: 'sofa' does not find 'couch' without synonyms or embeddings"
+    ],
+    "options": [
+      {"name": "Search engine (Elasticsearch, OpenSearch)", "tradeoff": "Powerful ranking and filters, with a cluster to run and data to sync."},
+      {"name": "Database full-text search", "tradeoff": "No extra system, and fine for smaller collections."},
+      {"name": "Vector search", "tradeoff": "Matches meaning, but is weak on exact codes and names."},
+      {"name": "Both together", "tradeoff": "Best results, with two indexes to keep in step."}
+    ],
+    "kinds": ["search-index"],
+    "simulation": null,
+    "sources": [
+      {"title": "Elastic: Near real-time search", "url": "https://www.elastic.co/docs/manage-data/data-store/near-real-time-search"}
+    ]
+  },
+  {
+    "id": "queues-streams",
+    "title": "Queues and streams",
+    "group": "messaging",
+    "summary": "Hand work to another program without waiting for it.",
+    "how": "A queue holds tasks. A worker takes one, does it, and confirms, and then it is deleted. If the worker dies, the task shows up again for another. A stream is a log of events that are kept for a while. Each group of readers has its own position, so many can read the same events, and you can go back and replay. Order is kept only within a partition.",
+    "whenToUse": [
+      "Queue: jobs that need doing once, such as sending an email",
+      "Stream: events that several systems care about",
+      "Evening out bursts, so that a peak becomes a short delay",
+      "Letting one part fail without breaking the part that feeds it"
+    ],
+    "pitfalls": [
+      "Messages can arrive twice. Make the work safe to repeat.",
+      "A message that always fails blocks others or loops forever. Move it to a dead-letter queue after a few tries.",
+      "A growing queue hides a problem. Alert on the age of the oldest message.",
+      "If work comes in faster than it gets done, a queue only delays the failure",
+      "In a stream, more readers than partitions in a group sit idle"
+    ],
+    "options": [
+      {"name": "Task queue (SQS, RabbitMQ)", "tradeoff": "Easy to run and retry one message, but no replay."},
+      {"name": "Stream (Kafka, Kinesis)", "tradeoff": "Replay and many readers, but one slow message holds up its partition."},
+      {"name": "Database table as a queue", "tradeoff": "No new system, and saved with your data. Fine up to a moderate load."},
+      {"name": "Direct call", "tradeoff": "Simplest, but the caller waits and shares every failure."}
+    ],
+    "kinds": ["queue", "stream"],
+    "simulation": "queue",
+    "sources": [
+      {"title": "Apache Kafka: Introduction", "url": "https://kafka.apache.org/intro/"},
+      {"title": "Amazon SQS: Visibility timeout", "url": "https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html"}
+    ]
+  },
+  {
+    "id": "consistency-cap",
+    "title": "Consistency and CAP",
+    "group": "data",
+    "summary": "What readers may see right after a write, and what you give up when the network breaks.",
+    "how": "With strong consistency, every read sees the latest write, as if there were one copy. With eventual consistency, copies may differ for a moment and then agree. CAP says: when the network splits the copies into groups that cannot talk, a group must either refuse some requests (stay consistent) or answer with possibly old data (stay available). Without a split you can have both, but waiting for other copies still costs time.",
+    "whenToUse": [
+      "Strong: money, stock, seats, usernames, permissions",
+      "Eventual: likes, view counts, feeds, search results",
+      "In between: users should at least see their own changes"
+    ],
+    "pitfalls": [
+      "Saying a system 'picks two of three'. Network splits happen whether you pick them or not.",
+      "Making one choice for the whole system. Decide for each kind of data.",
+      "The C in CAP is not the C in ACID. ACID's C means that your data rules hold.",
+      "Assuming that eventual means a few milliseconds. Under failure it can be minutes."
+    ],
+    "options": [
+      {"name": "Strong (linearizable)", "tradeoff": "Easy to reason about, but slower and sometimes unavailable."},
+      {"name": "Read your own writes", "tradeoff": "Users see their own changes, while others may lag. Cheap to add."},
+      {"name": "Causal", "tradeoff": "A reply never shows before its question. Needs extra tracking."},
+      {"name": "Eventual", "tradeoff": "Fast and always up, but your code must cope with old data and conflicts."}
+    ],
+    "kinds": ["sql-db", "nosql-db", "cache"],
+    "simulation": null,
+    "sources": [
+      {"title": "Eric Brewer: CAP twelve years later, how the rules have changed", "url": "https://www.infoq.com/articles/cap-twelve-years-later-how-the-rules-have-changed"},
+      {"title": "DeCandia et al.: Dynamo", "url": "https://www.cs.princeton.edu/courses/archive/fall15/cos518/papers/dynamo.pdf"}
+    ]
+  },
+  {
+    "id": "transactions",
+    "title": "Transactions",
+    "group": "data",
+    "summary": "Change several things as one step: all of it happens, or none of it.",
+    "how": "Between BEGIN and COMMIT, the database treats your changes as one unit. If anything fails, all of it is undone. The isolation level decides how much transactions running at the same time can affect each other. Read committed, the default in PostgreSQL, only hides unfinished work. Serializable acts as if transactions ran one after another, and cancels some that you must then retry.",
+    "whenToUse": [
+      "Moving money or stock between rows",
+      "Creating records that make no sense without each other",
+      "Checking something and then acting on it, such as 'only if the seat is free'"
+    ],
+    "pitfalls": [
+      "Read, compute in code, then write: two requests can overwrite each other. Use UPDATE ... SET x = x - 1 WHERE x > 0, or lock the row.",
+      "Calling another service inside a transaction, which holds locks while you wait",
+      "Locking rows in a different order each time, which leads to deadlocks",
+      "Using serializable without code to retry"
+    ],
+    "options": [
+      {"name": "Conditional update", "tradeoff": "No long lock, and one statement does it all. Fits most cases."},
+      {"name": "Row lock (SELECT FOR UPDATE)", "tradeoff": "Easy to follow, but others wait."},
+      {"name": "Version number", "tradeoff": "No waiting, but the loser must retry. Good when conflicts are rare."},
+      {"name": "Serializable", "tradeoff": "The database finds conflicts for you, at the cost of retries and some speed."}
+    ],
+    "kinds": ["sql-db"],
+    "simulation": null,
+    "sources": [
+      {"title": "PostgreSQL: Transaction isolation", "url": "https://www.postgresql.org/docs/current/transaction-iso.html"},
+      {"title": "PostgreSQL: Explicit locking", "url": "https://www.postgresql.org/docs/current/explicit-locking.html"}
+    ]
+  },
+  {
+    "id": "sagas-idempotency",
+    "title": "Sagas and idempotency",
+    "group": "reliability",
+    "summary": "Keep several services in agreement when no single transaction can cover them all.",
+    "how": "A saga is a chain of local transactions, one per service. If step three fails, you run an opposite action for steps two and one: refund the payment, release the stock. Any step may be repeated after a timeout, so each must be idempotent: doing it twice has the same effect as once. The usual way is a unique key per operation that the receiver remembers. An outbox table makes sure an event is published if and only if the data changed.",
+    "whenToUse": [
+      "An order that touches payment, stock, and shipping in different services",
+      "Any request that a client or queue may send again",
+      "Publishing an event together with a database change"
+    ],
+    "pitfalls": [
+      "Undoing is not the same as never having happened. An email cannot be unsent, so do such steps last.",
+      "Others can see the half-finished state. Show it openly, for example as 'pending'.",
+      "Making a new key on each retry, which defeats the purpose",
+      "If all the data fits in one database, a plain transaction is much simpler"
+    ],
+    "options": [
+      {"name": "Orchestrated saga", "tradeoff": "One service leads, so the state is easy to see, but it knows about everyone."},
+      {"name": "Choreographed saga", "tradeoff": "Services react to events with no leader, but the flow is hard to follow."},
+      {"name": "Two-phase commit", "tradeoff": "True all-or-nothing, but everyone waits if the coordinator dies, and few services support it."},
+      {"name": "One database", "tradeoff": "No saga needed. Think twice before splitting it."}
+    ],
+    "kinds": ["service", "queue", "stream", "sql-db"],
+    "simulation": null,
+    "sources": [
+      {"title": "AWS: Saga patterns", "url": "https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/saga.html"},
+      {"title": "AWS: Transactional outbox pattern", "url": "https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html"},
+      {"title": "Stripe: Designing robust and predictable APIs with idempotency", "url": "https://stripe.com/blog/idempotency"}
+    ]
+  },
+  {
+    "id": "retries-circuit-breakers",
+    "title": "Timeouts, retries, and circuit breakers",
+    "group": "reliability",
+    "summary": "Deal with a slow or broken dependency without going down with it.",
+    "how": "Set a timeout on every call, so a slow service cannot hold your threads forever. Retry short failures a few times, wait longer each time, and add randomness (jitter) so clients do not all come back at once. A circuit breaker counts failures. After too many, it opens and calls fail right away. After a pause it lets a few test calls through, and closes again if they work.",
+    "whenToUse": [
+      "Every call over a network needs a timeout",
+      "Retries for brief errors on actions that are safe to repeat",
+      "A circuit breaker when a dependency fails for minutes and you have a fallback"
+    ],
+    "pitfalls": [
+      "Retries at every layer multiply. Three tries at each of three layers is 27 calls. Retry in one place.",
+      "Retrying errors that will never pass, such as a 400",
+      "Retrying a payment without an idempotency key",
+      "A timeout longer than the caller's own, so you work for someone who has left"
+    ],
+    "options": [
+      {"name": "Retry with backoff and jitter", "tradeoff": "Fixes short glitches, but adds load to a service that is struggling."},
+      {"name": "Circuit breaker", "tradeoff": "Gives it time to recover, but some calls that would have worked are refused."},
+      {"name": "Fallback", "tradeoff": "Show old or simpler data. It has to be tested, or it fails when you need it."},
+      {"name": "Separate pools (bulkhead)", "tradeoff": "One slow dependency cannot use up all threads, with more settings to tune."},
+      {"name": "Load shedding", "tradeoff": "Refuse less important work early, to keep the rest fast."}
+    ],
+    "kinds": ["service", "external", "api-gateway"],
+    "simulation": "circuit-breaker",
+    "sources": [
+      {"title": "Amazon Builders' Library: Timeouts, retries, and backoff with jitter", "url": "https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter"},
+      {"title": "Azure: Circuit breaker pattern", "url": "https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker"}
+    ]
+  },
+  {
+    "id": "observability",
+    "title": "Observability",
+    "group": "reliability",
+    "summary": "See what your system is doing, so you can find out why it is slow or broken.",
+    "how": "Metrics are numbers over time, such as requests per second. They are cheap and good for alerts. Logs are records of single events, with details. Traces follow one request through every service, and show where the time went. A shared trace ID ties them together. Four numbers cover most services: latency, traffic, errors, and how full the system is.",
+    "whenToUse": [
+      "Anything that real people depend on",
+      "Metrics to notice a problem, traces to find where it is, and logs to find out why",
+      "Checking whether a release made things worse"
+    ],
+    "pitfalls": [
+      "Averages hide pain. Look at the 95th and 99th percentile.",
+      "Alerts on causes, such as high CPU, wake people for nothing. Alert on what users feel.",
+      "A label with millions of values, such as user ID, makes metrics very expensive",
+      "Passwords and personal data in logs"
+    ],
+    "options": [
+      {"name": "Metrics", "tradeoff": "Cheap and fast, but cannot explain a single request."},
+      {"name": "Logs", "tradeoff": "Every detail, but costly at scale and slow to search."},
+      {"name": "Traces", "tradeoff": "Show the path across services, but each one must pass on the ID. Usually only a sample is kept."},
+      {"name": "Checks from outside", "tradeoff": "Catch problems users see even if your servers look fine, but only for paths you test."}
+    ],
+    "kinds": ["monitoring"],
+    "simulation": null,
+    "sources": [
+      {"title": "Google SRE Book: Monitoring distributed systems", "url": "https://sre.google/sre-book/monitoring-distributed-systems/"},
+      {"title": "OpenTelemetry: Observability primer", "url": "https://opentelemetry.io/docs/concepts/observability-primer/"}
+    ]
+  },
+  {
+    "id": "embeddings-vector-search",
+    "title": "Embeddings and vector search",
+    "group": "ai",
+    "summary": "Turn text or images into numbers, so that similar things can be found by distance.",
+    "how": "An embedding model reads a text and returns a vector: a list of several hundred numbers. It was trained so that texts with similar meaning land close together. To search, turn the question into a vector and find the closest stored ones. Checking every vector is exact but slow for millions, so a vector index such as HNSW checks only a small part and finds nearly all of the closest ones.",
+    "whenToUse": [
+      "Searching by meaning when people use other words than the documents do",
+      "Finding similar products, pictures, or support tickets",
+      "Getting passages for a language model (RAG)",
+      "A first, fast selection in recommendations"
+    ],
+    "pitfalls": [
+      "Vectors from two models cannot be compared. A new model means converting everything again.",
+      "Weak on part numbers, names, and 'not'. Combine it with keyword search.",
+      "The closest result can still be irrelevant. Set a minimum score.",
+      "Below about 100,000 vectors, comparing with all of them is fast enough. You may not need a special database."
+    ],
+    "options": [
+      {"name": "Compare with all", "tradeoff": "Exact and simple, but time grows with the data."},
+      {"name": "HNSW", "tradeoff": "Fast and accurate, but uses a lot of memory and builds slowly."},
+      {"name": "IVF (grouped by cluster)", "tradeoff": "Smaller and quicker to build, but misses more unless tuned."},
+      {"name": "Smaller numbers (quantization)", "tradeoff": "A quarter of the memory or less, with a small loss in accuracy."},
+      {"name": "pgvector in PostgreSQL", "tradeoff": "No new system, and good for up to some millions of vectors."}
+    ],
+    "kinds": ["embedding-model", "vector-db"],
+    "simulation": null,
+    "sources": [
+      {"title": "Malkov and Yashunin: HNSW graphs for nearest neighbor search", "url": "https://arxiv.org/pdf/1603.09320"},
+      {"title": "Sentence Transformers: Semantic search", "url": "https://sbert.net/examples/applications/semantic-search/README.html"}
+    ]
+  },
+  {
+    "id": "model-serving",
+    "title": "Model serving and batching",
+    "group": "ai",
+    "summary": "Run a trained model behind an API, and share the GPU between many requests.",
+    "how": "Using a trained model to get answers is called inference. A GPU does thousands of small calculations at once, so handling one request at a time leaves most of it idle. Batching groups requests into one step. Language models write one token (about three quarters of a word) per step, and answers differ in length. With continuous batching, finished requests leave after any step and new ones take their place, so the GPU stays full.",
+    "whenToUse": [
+      "You run your own model and have steady traffic",
+      "Data may not leave your servers",
+      "Heavy use, where your own GPUs cost less than paying per call"
+    ],
+    "pitfalls": [
+      "Waiting to fill a batch adds delay. Set a time limit of a few milliseconds.",
+      "For language models, GPU memory for the text in progress runs out before computing power does",
+      "Starting a new server takes minutes, because the model must be loaded. Scale up early.",
+      "GPU usage can show 100% while people wait. Watch the queue and the time to the first token."
+    ],
+    "options": [
+      {"name": "Hosted model API", "tradeoff": "Nothing to run and pay per use, but data leaves and costs grow with traffic."},
+      {"name": "Your own GPUs", "tradeoff": "Control and lower cost when busy, but expensive when idle."},
+      {"name": "Fixed batches", "tradeoff": "Simple, and good if all requests are alike. Short answers wait for long ones."},
+      {"name": "Continuous batching", "tradeoff": "Best for language models, with a more complex server."},
+      {"name": "Predict ahead of time", "tradeoff": "Compute all answers at night and store them, if the inputs are known."}
+    ],
+    "kinds": ["model-server", "llm"],
+    "simulation": "llm-batching",
+    "sources": [
+      {"title": "Yu et al.: Orca, a distributed serving system for generative models", "url": "https://www.usenix.org/conference/osdi22/presentation/yu"},
+      {"title": "Kwon et al.: PagedAttention and vLLM", "url": "https://arxiv.org/abs/2309.06180"}
+    ]
+  },
+  {
+    "id": "rag",
+    "title": "RAG basics",
+    "group": "ai",
+    "summary": "Look up relevant text first, then let a language model answer from it.",
+    "how": "A language model knows what was in its training data, not your documents or today's news. Retrieval-augmented generation (RAG) fixes that at question time. Ahead of time, cut documents into short passages and index them. When a question comes in, find the best passages, put them in the prompt with the question, and ask for an answer based only on them, with sources. A reranker can improve the choice, and a guardrail can check the input and output.",
+    "whenToUse": [
+      "Answers from private or changing documents",
+      "Answers that must show their source",
+      "Different users who may see different documents"
+    ],
+    "pitfalls": [
+      "If the right passage is not found, the best model still answers wrong. Measure the search on its own.",
+      "Check permissions during the search. The model cannot keep a secret that is in its prompt.",
+      "Passages can contain hidden instructions (prompt injection). Treat them as untrusted.",
+      "A small set of documents may fit in the prompt as a whole, with no search at all"
+    ],
+    "options": [
+      {"name": "RAG", "tradeoff": "Fresh, with sources, and cheap to update, but only as good as the search."},
+      {"name": "Everything in the prompt", "tradeoff": "No search to build, but slow and costly when the text is long."},
+      {"name": "Fine-tuning", "tradeoff": "Teaches a style or format. A poor way to add facts."},
+      {"name": "Agent that searches several times", "tradeoff": "Handles harder questions, but is slower and less predictable."}
+    ],
+    "kinds": ["llm", "vector-db", "reranker", "guardrail"],
+    "simulation": null,
+    "sources": [
+      {"title": "Lewis et al.: Retrieval-augmented generation", "url": "https://arxiv.org/abs/2005.11401"},
+      {"title": "Anthropic: Contextual retrieval", "url": "https://www.anthropic.com/engineering/contextual-retrieval"}
+    ]
+  },
+  {
+    "id": "feature-stores",
+    "title": "Feature stores",
+    "group": "ai",
+    "summary": "Give a model the same inputs live as it had in training.",
+    "how": "A feature is one input to a model, such as 'payments in the last 10 minutes'. A feature store defines each one once and keeps it in two places. The online store has only the latest values and answers in milliseconds. The offline store keeps the history for training. To build training data, it looks up each value as it was at the time of each past event, so the model never sees the future.",
+    "whenToUse": [
+      "Several models share the same inputs",
+      "Live predictions need history, such as a user's last hour",
+      "Fraud detection, recommendations, and ranking"
+    ],
+    "pitfalls": [
+      "Computing a feature in SQL for training and in other code for live use. Small differences quietly make the model worse (training-serving skew).",
+      "Using today's value for a past event, which makes test results look too good",
+      "Building one for a single simple model. A shared function is enough."
+    ],
+    "options": [
+      {"name": "Feature store (Feast and others)", "tradeoff": "One definition for both uses, with another system to run."},
+      {"name": "Shared code library", "tradeoff": "Light and simple, but you handle storage and history."},
+      {"name": "Log features when used", "tradeoff": "The training data matches exactly, but a new feature starts with no history."},
+      {"name": "Send features with the request", "tradeoff": "No lookup, if the caller already knows them."}
+    ],
+    "kinds": ["feature-store"],
+    "simulation": null,
+    "sources": [
+      {"title": "Feast documentation", "url": "https://docs.feast.dev/"},
+      {"title": "Google: Rules of machine learning", "url": "https://developers.google.com/machine-learning/guides/rules-of-ml/"}
+    ]
+  }
+]

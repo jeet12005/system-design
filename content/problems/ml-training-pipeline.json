@@ -1,0 +1,139 @@
+{
+  "id": "ml-training-pipeline",
+  "title": "ML training pipeline",
+  "track": "ai",
+  "difficulty": "medium",
+  "summary": "Turn fresh data into a tested model in production every week, with every step repeatable and a quick way back.",
+  "requirements": {
+    "functional": ["Train a new model every week, or when quality drops", "Stop if the data looks wrong", "Put a model live only if it beats the current one", "Go back to the previous version within minutes"],
+    "nonFunctional": ["Any model can be rebuilt from its record", "A crash at hour 8 does not mean starting over", "A bad model never reaches all users"]
+  },
+  "estimates": [
+    {"label": "Training data", "value": "about 900 GB", "how": "90 days x 10M examples a day = 900M rows x 1 KB"},
+    {"label": "One pass over the data", "value": "about 3.1 hours", "how": "900M rows / (8 GPUs x 10,000 rows per second) = 11,250 seconds"},
+    {"label": "Full training run", "value": "about 9.4 hours", "how": "3 passes over the data"},
+    {"label": "Lost work after a crash", "value": "about 8 minutes on average", "how": "A checkpoint every 15 minutes, and a crash falls halfway between two on average"},
+    {"label": "Cost per run", "value": "about $225", "how": "8 GPUs x 9.4 hours = 75 GPU hours x $3, an assumed price"}
+  ],
+  "api": [
+    {"method": "POST", "path": "/runs", "does": "Starts a run with a config and a data date"},
+    {"method": "GET", "path": "/runs/{id}", "does": "Returns the status, charts, and test results"},
+    {"method": "POST", "path": "/models/{name}/versions/{v}/promote", "does": "Puts a version live, starting with a small share of traffic"},
+    {"method": "POST", "path": "/models/{name}/rollback", "does": "Goes back to the previous version"}
+  ],
+  "dataModel": [
+    {"name": "runs", "fields": ["run_id (key)", "code version", "data version", "settings", "results", "status"], "note": "These three versions plus the settings and random seed are what you need to rebuild a model."},
+    {"name": "model_versions", "fields": ["name + version (key)", "file address", "run_id", "stage: candidate, live, retired", "approved_by"], "note": "Shows exactly which model is live and where it came from."},
+    {"name": "feature_rows", "fields": ["entity_id", "event_time", "values"], "note": "The time is needed so that training sees only what was known at that moment."}
+  ],
+  "nodes": [
+    {"id": "raw", "kind": "object-storage", "label": "Raw data", "col": 0, "row": 1, "what": "Stores events and labels as they came in, by day. Nothing is changed.", "why": "If a later step had a bug, you can run it again on the original data.", "fails": "The run waits. The live model is not affected.", "alternatives": [{"name": "Data warehouse", "tradeoff": "Easy to query with SQL, but slower and more costly to read in full for training."}]},
+    {"id": "engineer", "kind": "client", "label": "ML engineer", "col": 1, "row": 0, "what": "Writes the training code and approves risky releases.", "why": "Someone has to decide what the model should learn and own the result.", "fails": "The weekly runs go on by themselves.", "alternatives": [{"name": "Fully automatic releases", "tradeoff": "Faster, and fine once you trust the tests."}]},
+    {"id": "orch", "kind": "scheduler", "label": "Pipeline manager", "col": 2, "row": 0, "what": "Starts each step when the one before it is done, retries failures, and stops when a check fails.", "why": "Run by hand, a step gets skipped sooner or later.", "fails": "No new runs. Steps that finished are remembered, so it continues from there.", "alternatives": [{"name": "A cron job and a script", "tradeoff": "Good enough at the start, but one failure means running everything again."}]},
+    {"id": "validate", "kind": "worker", "label": "Data checks", "col": 1, "row": 1, "what": "Checks that columns are there, values are in range, and numbers look like last week's.", "why": "Bad data gives no error. It just trains a worse model.", "fails": "The run stops and the current model stays. That is the point.", "alternatives": [{"name": "Look at results after training", "tradeoff": "Less to build, but you spend 9 hours to find a broken column."}]},
+    {"id": "features", "kind": "feature-store", "label": "Feature store", "col": 2, "row": 1, "what": "Computes model inputs, called features, and keeps their history. The live model reads the same definitions.", "why": "Training and live use must compute each input in the same way.", "fails": "Training waits. The live model needs its own copy to stay up.", "alternatives": [{"name": "A shared code library", "tradeoff": "No extra system. Works well if few models share inputs."}]},
+    {"id": "trainer", "kind": "worker", "label": "GPU training job", "col": 3, "row": 1, "what": "Shows the model examples, measures the error, and adjusts its numbers a little, over and over, on 8 GPUs.", "why": "Eight GPUs split each batch and combine what they learned, which cuts days to hours.", "fails": "It restarts from the last checkpoint and loses a few minutes.", "alternatives": [{"name": "One larger GPU", "tradeoff": "No coordination between machines, if the model and schedule allow it."}, {"name": "Adjust an existing model", "tradeoff": "Much less data and time. The best start for text and images."}]},
+    {"id": "ckpt", "kind": "object-storage", "label": "Checkpoints", "col": 3, "row": 2, "what": "Stores a snapshot of the training every 15 minutes: the model, the optimizer, and the position in the data.", "why": "At 9 hours on 8 machines, something fails sooner or later.", "fails": "Training continues, but a crash would now cost more. Alert.", "alternatives": [{"name": "Local disk", "tradeoff": "Faster to write, but gone if the machine dies."}]},
+    {"id": "tracker", "kind": "sql-db", "label": "Run history", "col": 4, "row": 2, "what": "Records code, data, settings, and results of every run.", "why": "In three months someone will ask why this model is different.", "fails": "Do not start new runs, because they could not be reproduced.", "alternatives": [{"name": "A spreadsheet", "tradeoff": "Everyone starts here, and it stops being kept up to date."}]},
+    {"id": "eval", "kind": "worker", "label": "Model tests", "col": 4, "row": 1, "what": "Compares the new model with the live one on recent data that neither was trained on, overall and per user group.", "why": "A better average can hide that new users now get worse results.", "fails": "Nothing is released. The live model stays.", "alternatives": [{"name": "Only watch it live", "tradeoff": "Real behavior is the best test, but users pay for mistakes."}]},
+    {"id": "registry", "kind": "sql-db", "label": "Model registry", "col": 5, "row": 1, "what": "Lists each approved version, where its file is, and which one is live.", "why": "Going back means pointing to the previous row, not training again.", "fails": "Live servers keep the model in memory. No releases until it is back.", "alternatives": [{"name": "Folders with dates", "tradeoff": "Simple, but nobody is sure which one is live."}]},
+    {"id": "serve", "kind": "model-server", "label": "Live model servers", "col": 6, "row": 1, "what": "Answer prediction requests. A new version starts with 5% of traffic.", "why": "Some problems only show up with real traffic, such as slow answers or missing inputs.", "fails": "The other servers take over. If the new version fails, its 5% goes back to the old one.", "alternatives": [{"name": "Predict everything overnight", "tradeoff": "No live servers, if a list per user once a day is enough."}]},
+    {"id": "monitor", "kind": "monitoring", "label": "Model monitoring", "col": 6, "row": 0, "what": "Watches inputs, predictions, and results over time, not just errors.", "why": "A model can answer fast, with no errors, and still be wrong because the world changed.", "fails": "The model may get worse without anyone noticing. Weekly training limits the damage.", "alternatives": [{"name": "Check only when users complain", "tradeoff": "Costs nothing, and you find out last."}]}
+  ],
+  "edges": [
+    {"from": "raw", "to": "validate", "label": "new days"},
+    {"from": "validate", "to": "features", "label": "clean rows"},
+    {"from": "features", "to": "trainer", "label": "training rows"},
+    {"from": "trainer", "to": "ckpt", "label": "every 15 minutes"},
+    {"from": "trainer", "to": "tracker", "label": "settings, error"},
+    {"from": "trainer", "to": "eval", "label": "new model"},
+    {"from": "eval", "to": "tracker", "label": "test results"},
+    {"from": "eval", "to": "registry", "label": "approved version"},
+    {"from": "registry", "to": "serve", "label": "deploy"},
+    {"from": "serve", "to": "monitor", "label": "inputs, predictions"},
+    {"from": "monitor", "to": "orch", "label": "quality dropped"},
+    {"from": "engineer", "to": "orch", "label": "start, approve"},
+    {"from": "orch", "to": "validate", "label": "step 1"},
+    {"from": "orch", "to": "trainer", "label": "step 2"},
+    {"from": "orch", "to": "eval", "label": "step 3"}
+  ],
+  "flows": [
+    {"id": "weekly", "title": "The weekly run", "steps": [
+      {"from": "orch", "to": "validate", "text": "It is Monday, so the run starts."},
+      {"from": "raw", "to": "validate", "text": "The checks read the last 90 days."},
+      {"from": "validate", "to": "features", "text": "The data looks normal, so features are computed."},
+      {"from": "orch", "to": "trainer", "text": "Next step: train."},
+      {"from": "features", "to": "trainer", "text": "The job reads each row as it was at that time."},
+      {"from": "trainer", "to": "ckpt", "text": "It saves its progress every 15 minutes."},
+      {"from": "trainer", "to": "tracker", "text": "It logs the code version, data version, settings, and error."},
+      {"from": "trainer", "to": "eval", "text": "The finished model is handed over."},
+      {"from": "orch", "to": "eval", "text": "Next step: test."},
+      {"from": "eval", "to": "tracker", "text": "The new model is better overall, and no group got worse."},
+      {"from": "eval", "to": "registry", "text": "It is registered as a new version."},
+      {"from": "registry", "to": "serve", "text": "It goes to 5% of traffic, then to 25%, then to everyone."}
+    ]},
+    {"id": "crash", "title": "A GPU machine dies", "steps": [
+      {"from": "trainer", "to": "ckpt", "text": "The last snapshot was 6 minutes ago."},
+      {"from": "orch", "to": "trainer", "text": "The pipeline manager starts the job again on healthy machines."},
+      {"from": "ckpt", "to": "trainer", "text": "It loads the snapshot, including the place in the data."},
+      {"from": "trainer", "to": "eval", "text": "The run finishes 15 minutes late instead of 8 hours late."}
+    ]},
+    {"id": "drift", "title": "The world changes", "steps": [
+      {"from": "serve", "to": "monitor", "text": "The average input has moved away from what the model was trained on."},
+      {"from": "monitor", "to": "orch", "text": "The alert starts a run early."},
+      {"from": "orch", "to": "validate", "text": "The checks confirm that the data is right and that behavior really did change."},
+      {"from": "engineer", "to": "orch", "text": "Because the shift is large, a person approves the release."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Testing without fooling yourself", "body": "If you shuffle all the data and hold out a random 10%, the model trains on Thursday and is tested on Wednesday. It has seen the future, and the score is too good. Split by time instead: train on the first 80 days, tune on the next 5, and test on the last 5. That is what it will face when live."},
+    {"title": "Training on several GPUs", "body": "Each GPU gets the same model and a different part of the batch. After each step, they average their corrections so all copies stay equal. This is called data parallel training. Eight GPUs are a little less than eight times as fast because of the talking in between. If the model is too big for one GPU, you have to split the model itself, which is harder."},
+    {"title": "Different kinds of drift", "body": "The inputs can change, such as a new country with new users. Or the meaning can change, where the same inputs now lead to a different result, as when prices suddenly rise. Inputs can be checked right away. The second kind shows only once real outcomes come in. Watch both, and check for a broken data feed first, since that is the more common cause."},
+    {"title": "Releasing in small steps", "body": "First run the new model on copies of real requests and only compare (shadow). Then give it 5% of traffic (canary) and watch speed, errors, and results. Go up in steps. Keep the old version loaded, so going back is a switch and not a deploy."}
+  ],
+  "tradeoffs": [
+    {"choice": "Stop when data looks wrong", "instead": "Train anyway", "because": "A week-old model is almost always better than one trained on broken data."},
+    {"choice": "Weekly plus on demand", "instead": "Constant training", "because": "It is simple to operate, and most problems do not change by the hour."},
+    {"choice": "Compare with the live model", "instead": "A fixed target score", "because": "The question is whether users are better off, and data gets easier or harder over time."}
+  ],
+  "terms": [
+    {"term": "Training", "meaning": "Adjusting a model's internal numbers until its answers match the examples."},
+    {"term": "Epoch", "meaning": "One full pass over the training data."},
+    {"term": "Checkpoint", "meaning": "A saved snapshot of a training run that it can continue from."},
+    {"term": "Feature", "meaning": "One input to a model, such as days since last visit."},
+    {"term": "Optimizer", "meaning": "The method that decides how to change the model's numbers after each step."},
+    {"term": "Holdout data", "meaning": "Examples kept away from training, used only for testing."},
+    {"term": "Drift", "meaning": "When live data or behavior moves away from what the model learned."},
+    {"term": "Canary", "meaning": "Releasing to a small share of traffic first."},
+    {"term": "Training-serving skew", "meaning": "When a model gets different inputs live than in training, often because of two versions of the same code."}
+  ],
+  "practice": {
+    "prompt": "Design a pipeline that retrains a model every week on 900 GB of data. Training takes 9 hours on 8 GPUs. Broken data must not produce a model, a crash must not cost a day, and a worse model must never reach everyone.",
+    "hints": ["A column has been empty since Tuesday. Which step should notice, and how early?", "A machine dies after 8 hours. What do you wish you had saved?", "The new model has a better average. What else do you check before users get it?", "It is live and something is wrong. What is the fastest way back?"],
+    "distractors": [
+      {"id": "x-llm", "kind": "llm", "label": "Language model", "whyNot": "The task is to train and release your own model. A ready-made text model does not run a pipeline."},
+      {"id": "x-gateway", "kind": "api-gateway", "label": "Public API gateway", "whyNot": "Steps start each other inside the company. No outside callers need to be managed."},
+      {"id": "x-vector", "kind": "vector-db", "label": "Vector database", "whyNot": "Training reads rows in bulk. Nothing is looked up by similarity."},
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN for model files", "whyNot": "A handful of servers in one place load the model once per release."}
+    ],
+    "optionalNodes": ["features", "engineer"],
+    "acceptedEdges": [
+      {"from": "orch", "to": "features", "note": "Correct as well. The manager starts this step too."},
+      {"from": "orch", "to": "registry", "note": "Fine if the manager registers the model."},
+      {"from": "features", "to": "serve", "note": "Correct in practice. The live model reads the same features."},
+      {"from": "ckpt", "to": "registry", "note": "Fine if the registry points to the final checkpoint."},
+      {"from": "ckpt", "to": "eval", "note": "Fine if the tests load the model from storage."},
+      {"from": "serve", "to": "raw", "note": "Fine. Live requests become the next training data."},
+      {"from": "features", "to": "eval", "note": "Fine. The tests need rows too."},
+      {"from": "monitor", "to": "raw", "note": "Fine if monitoring compares with older data."},
+      {"from": "engineer", "to": "registry", "note": "Fine if a person approves versions there."},
+      {"from": "validate", "to": "trainer", "note": "Fine if you skip the feature store."}
+    ]
+  },
+  "sources": [
+    {"title": "Google Cloud: MLOps, continuous delivery and automation pipelines", "url": "https://docs.cloud.google.com/architecture/mlops-continuous-delivery-and-automation-pipelines-in-machine-learning"},
+    {"title": "Google SRE Workbook: Canarying releases", "url": "https://sre.google/workbook/canarying-releases/"},
+    {"title": "PyTorch: Kubeflow Trainer joins the PyTorch ecosystem", "url": "https://pytorch.org/blog/pytorch-on-kubernetes-kubeflow-trainer-joins-the-pytorch-ecosystem/"},
+    {"title": "Google: Rules of machine learning", "url": "https://developers.google.com/machine-learning/guides/rules-of-ml/"}
+  ]
+}

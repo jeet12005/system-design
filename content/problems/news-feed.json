@@ -1,0 +1,116 @@
+{
+  "id": "news-feed",
+  "title": "News feed",
+  "track": "software",
+  "difficulty": "medium",
+  "summary": "Show each person recent posts from the accounts they follow, even when some accounts have millions of followers.",
+  "requirements": {
+    "functional": ["Publish a short post", "Load a feed of posts from followed accounts", "Follow and unfollow accounts"],
+    "nonFunctional": ["The feed loads in under 200 ms", "New posts reach most followers within a few seconds", "A slightly old feed is fine, but a missing feed is not"]
+  },
+  "estimates": [
+    {"label": "Feed loads", "value": "about 23,000 per second", "how": "200M daily users x 10 loads = 2B a day / 86,400 seconds"},
+    {"label": "New posts", "value": "about 1,160 per second", "how": "200M users x 0.5 posts = 100M a day / 86,400 seconds"},
+    {"label": "Timeline writes", "value": "about 232,000 per second", "how": "1,160 posts x 200 followers on average"},
+    {"label": "Timeline memory", "value": "about 3.2 TB", "how": "200M users x 800 entries x 20 bytes, before replicas"}
+  ],
+  "api": [
+    {"method": "POST", "path": "/posts", "does": "Publishes a post and returns its ID"},
+    {"method": "GET", "path": "/feed?before={post_id}", "does": "Returns the next page of the feed"},
+    {"method": "PUT", "path": "/following/{user_id}", "does": "Follows an account"}
+  ],
+  "dataModel": [
+    {"name": "posts", "fields": ["post_id (key)", "author_id", "text", "media_url", "created_at"], "note": "The only full copy of a post. Also indexed by author, for profiles and very popular accounts."},
+    {"name": "follows", "fields": ["follower_id", "followee_id", "created_at"], "note": "Needs a lookup in both directions: who I follow, and who follows me."},
+    {"name": "timeline", "fields": ["user_id (key)", "list of post_id + author_id, newest first", "popular accounts followed"], "note": "In memory only, capped at 800 entries. It holds IDs, not text, so an edited or deleted post is always right."}
+  ],
+  "nodes": [
+    {"id": "app", "kind": "client", "label": "App", "col": 0, "row": 1, "what": "Publishes posts and scrolls through the feed.", "why": "Both paths start here, but reading happens about 20 times as often as writing.", "fails": "It shows the last feed it saved and offers a refresh.", "alternatives": [{"name": "Web client", "tradeoff": "Same API. It can render the first page on the server for a faster start."}]},
+    {"id": "posts", "kind": "service", "label": "Post service", "col": 1, "row": 0, "what": "Checks and saves a new post, then announces it.", "why": "Publishing should be quick for the author, however many followers they have.", "fails": "Publishing fails and the app keeps a draft. Feeds still load.", "alternatives": [{"name": "One service for posts and feeds", "tradeoff": "Less to run, but a burst of reads could slow down publishing."}]},
+    {"id": "feed", "kind": "service", "label": "Feed service", "col": 1, "row": 2, "what": "Reads the user's prepared timeline, adds posts from very popular accounts, loads the text, and returns a page.", "why": "It keeps the read path short: a few lookups by key and a merge.", "fails": "It is stateless, so other copies take over.", "alternatives": [{"name": "Build the feed in the app", "tradeoff": "Less server work, but the phone would need one request per followed account."}]},
+    {"id": "events", "kind": "stream", "label": "New post stream", "col": 2, "row": 0, "what": "Holds published posts until the fan-out workers process them.", "why": "One post can cause a million timeline writes. The author should not wait for that.", "fails": "New posts stop reaching timelines until it recovers. They are saved, so the workers can catch up.", "alternatives": [{"name": "Task queue", "tradeoff": "Fine for fan-out alone, but a stream lets search and notifications read the same events."}]},
+    {"id": "store", "kind": "nosql-db", "label": "Post store", "col": 2, "row": 1, "what": "The permanent home of every post, found by ID or by author.", "why": "Reads are lookups by key at very high volume, with no joins.", "fails": "Replicas serve reads. Without them, the feed has IDs but no text to show.", "alternatives": [{"name": "Sharded SQL with a cache in front", "tradeoff": "Works well and is common, with more shards for you to manage."}]},
+    {"id": "fanout", "kind": "worker", "label": "Fan-out workers", "col": 3, "row": 1, "what": "Finds an author's followers and adds the post ID to each follower's timeline. Skips accounts with too many followers.", "why": "Doing the work once at write time makes each of the many reads cheap.", "fails": "Another worker takes over. Adding the same ID twice has no effect, so repeats are safe.", "alternatives": [{"name": "Build feeds on read", "tradeoff": "No write work, but each load must query hundreds of accounts."}]},
+    {"id": "graph", "kind": "sql-db", "label": "Follow graph", "col": 3, "row": 0, "what": "Stores who follows whom, and how many followers each account has.", "why": "Fan-out needs the full follower list in pages.", "fails": "Fan-out pauses and retries. Existing timelines still work.", "alternatives": [{"name": "Graph database", "tradeoff": "Handles friends of friends well, but this design only needs direct follows."}]},
+    {"id": "timelines", "kind": "cache", "label": "Timeline cache", "col": 3, "row": 2, "what": "Keeps a ready-made list of post IDs for each active user, plus the popular accounts they follow.", "why": "A feed load becomes one read from memory.", "fails": "The feed service rebuilds a lost timeline from the follow graph and post store. That is slow, so keep replicas.", "alternatives": [{"name": "Keep timelines in a database", "tradeoff": "Survives restarts and costs less per GB, but reads are slower."}]},
+    {"id": "ranker", "kind": "model-server", "label": "Ranking model", "col": 2, "row": 3, "what": "Scores a few hundred candidate posts by how likely this user is to care about them.", "why": "Newest first buries good posts when you follow many accounts.", "fails": "The feed falls back to newest first. Most users will not notice right away.", "alternatives": [{"name": "Newest first", "tradeoff": "Predictable and simple. Some users prefer it."}]}
+  ],
+  "edges": [
+    {"from": "app", "to": "posts", "label": "publish"},
+    {"from": "app", "to": "feed", "label": "load feed"},
+    {"from": "posts", "to": "store", "label": "save post"},
+    {"from": "posts", "to": "events", "label": "new post"},
+    {"from": "events", "to": "fanout", "label": "post + author"},
+    {"from": "fanout", "to": "graph", "label": "get followers"},
+    {"from": "fanout", "to": "timelines", "label": "add post ID"},
+    {"from": "feed", "to": "timelines", "label": "read timeline"},
+    {"from": "feed", "to": "store", "label": "load posts"},
+    {"from": "feed", "to": "ranker", "label": "score posts"}
+  ],
+  "flows": [
+    {"id": "publish", "title": "Publish a post", "steps": [
+      {"from": "app", "to": "posts", "text": "The author submits a post."},
+      {"from": "posts", "to": "store", "text": "The service saves it."},
+      {"from": "posts", "to": "events", "text": "It announces the new post."},
+      {"from": "posts", "to": "app", "text": "The author sees the post right away."},
+      {"from": "events", "to": "fanout", "text": "A worker picks up the event."},
+      {"from": "fanout", "to": "graph", "text": "It gets the author's followers, a few thousand at a time."},
+      {"from": "fanout", "to": "timelines", "text": "It adds the post ID to the timeline of each active follower and trims the list to 800."}
+    ]},
+    {"id": "read", "title": "Load the feed", "steps": [
+      {"from": "app", "to": "feed", "text": "The user opens the app."},
+      {"from": "feed", "to": "timelines", "text": "The service reads the prepared list of post IDs and the popular accounts this user follows."},
+      {"from": "feed", "to": "store", "text": "It gets recent posts by those popular accounts and the text for all the IDs."},
+      {"from": "feed", "to": "ranker", "text": "It asks for a score for each candidate."},
+      {"from": "ranker", "to": "feed", "text": "Scores come back in a few milliseconds."},
+      {"from": "feed", "to": "app", "text": "The user sees the first page."}
+    ]},
+    {"id": "popular", "title": "A popular account posts", "steps": [
+      {"from": "app", "to": "posts", "text": "An account with 30 million followers publishes."},
+      {"from": "posts", "to": "store", "text": "The post is saved as usual."},
+      {"from": "posts", "to": "events", "text": "The event is published as usual."},
+      {"from": "events", "to": "fanout", "text": "A worker picks it up."},
+      {"from": "fanout", "to": "graph", "text": "It sees that the follower count is over the limit and stops there."},
+      {"from": "app", "to": "feed", "text": "Later, a follower opens the app."},
+      {"from": "feed", "to": "store", "text": "The post is found by asking for the latest posts from the popular accounts they follow."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Fan out on write or on read?", "body": "On write, you copy each post ID into every follower's list, so reads are trivial and writes are heavy. On read, you store the post once and gather posts when someone opens the app. Reads outnumber posts about 20 to 1 here, so writing ahead wins for ordinary accounts. For an account with 30 million followers it loses badly, so those are merged on read."},
+    {"title": "Only fill timelines people look at", "body": "Many accounts have not opened the app in a month. Filling their timelines wastes memory. Skip them, and rebuild the list from the follow graph when they come back. Their first load is slower."},
+    {"title": "Pages that do not shift", "body": "If page two means skip 20 posts, new posts at the top push old ones down and the user sees repeats. Use the ID of the last post seen as the cursor instead: give me posts before this one."},
+    {"title": "Deleted posts and blocks", "body": "Timelines hold only IDs. If a post was deleted, its text is not found and the feed skips it. Check blocks and privacy at read time too. Otherwise you would have to remove entries from millions of lists."}
+  ],
+  "tradeoffs": [
+    {"choice": "Mixed fan-out", "instead": "One method for everyone", "because": "Ordinary accounts get fast reads, and popular accounts do not cause millions of writes per post."},
+    {"choice": "Post IDs in timelines", "instead": "Full posts in timelines", "because": "It uses far less memory, and an edit or delete happens in one place."},
+    {"choice": "Eventual consistency", "instead": "Instant delivery to every follower", "because": "Nobody can tell that a post arrived three seconds late."}
+  ],
+  "terms": [
+    {"term": "Fan-out", "meaning": "Copying one event to many receivers."},
+    {"term": "Hydration", "meaning": "Turning a list of IDs into full records."},
+    {"term": "Cursor", "meaning": "A marker for where the last page ended."},
+    {"term": "Ranking model", "meaning": "A program trained on past behavior that gives each post a score, used for sorting."}
+  ],
+  "practice": {
+    "prompt": "Design the home feed of a social app with 200 million daily users. Feeds load in under 200 ms and are read far more often than posts are written. Some accounts have tens of millions of followers.",
+    "hints": ["If a feed is built when the app opens, how many accounts must be checked?", "What work could be done ahead of time, when a post is published?", "Does your plan still work when the author has 30 million followers?"],
+    "distractors": [
+      {"id": "x-ws", "kind": "websocket", "label": "WebSocket servers", "whyNot": "Users pull the feed when they open or refresh it. A few seconds of delay is fine, so open connections are not needed."},
+      {"id": "x-sql", "kind": "sql-db", "label": "Table of every user's feed rows", "whyNot": "At 232,000 inserts a second and trimmed constantly, disposable lists of IDs do not belong in a transactional database."},
+      {"id": "x-search", "kind": "search-index", "label": "Search index", "whyNot": "The feed is defined by who you follow, not by words in a query."}
+    ],
+    "optionalNodes": ["ranker"],
+    "acceptedEdges": [
+      {"from": "feed", "to": "graph", "note": "Fine if the feed service looks up which popular accounts the user follows, or rebuilds a lost timeline."},
+      {"from": "posts", "to": "fanout", "note": "Fine at small scale, where a direct call can replace the stream."},
+      {"from": "posts", "to": "graph", "note": "Fine if the post service checks the follower count itself."},
+      {"from": "fanout", "to": "store", "note": "Fine if workers read the post before copying its ID."},
+      {"from": "app", "to": "graph", "note": "Fine. Following an account has to be saved somewhere."}
+    ]
+  },
+  "sources": [
+    {"title": "High Scalability: The architecture Twitter uses to deal with 150M active users", "url": "https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/"},
+    {"title": "InfoQ: Timelines at Scale (talk by Raffi Krikorian)", "url": "https://www.infoq.com/presentations/Twitter-Timeline-Scalability"}
+  ]
+}

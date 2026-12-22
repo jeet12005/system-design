@@ -1,0 +1,129 @@
+{
+  "id": "notification-system",
+  "title": "Notification system",
+  "track": "software",
+  "difficulty": "medium",
+  "summary": "Give every team one way to reach users by push and email, without spamming people or letting one broken provider block the rest.",
+  "requirements": {
+    "functional": ["Any internal service can send a notification with one call", "Send by push and email, following each user's settings", "Send campaigns to millions of users at a set time", "Show whether a message was delivered"],
+    "nonFunctional": ["Security codes go out within seconds, even during a campaign", "The same notification is not sent twice", "A slow email provider does not delay push"]
+  },
+  "estimates": [
+    {"label": "Daily volume", "value": "about 2,300 per second", "how": "50M users x 4 a day = 200M / 86,400 seconds"},
+    {"label": "Campaign peak", "value": "about 14,000 per second", "how": "50M messages spread over 1 hour / 3,600 seconds"},
+    {"label": "Delivery log", "value": "about 60 GB a day", "how": "200M x 300 bytes. Kept for 30 days, that is 1.8 TB."},
+    {"label": "Duplicate check", "value": "about 10 GB", "how": "200M keys x 50 bytes, kept for one day"}
+  ],
+  "api": [
+    {"method": "POST", "path": "/notifications", "does": "Sends a template to a user. Includes a dedupe key and a priority."},
+    {"method": "POST", "path": "/campaigns", "does": "Schedules a template for a group of users"},
+    {"method": "PUT", "path": "/users/{id}/preferences", "does": "Changes which topics and channels a user wants"},
+    {"method": "GET", "path": "/notifications/{id}", "does": "Returns the delivery status"}
+  ],
+  "dataModel": [
+    {"name": "users", "fields": ["user_id (key)", "email", "push_tokens", "topics turned off", "quiet hours", "time zone"], "note": "One read tells a sender everything about how to reach someone."},
+    {"name": "delivery_log", "fields": ["notification_id", "channel", "status: queued, sent, delivered, bounced", "time"], "note": "Written far more than it is read. Old rows expire."},
+    {"name": "templates", "fields": ["template_id", "language", "subject", "body"], "note": "Kept outside the code, so wording can change without a deploy."}
+  ],
+  "nodes": [
+    {"id": "apps", "kind": "service", "label": "Internal services", "col": 0, "row": 1, "what": "Orders, security, and social features that have something to tell a user.", "why": "They should say what happened, not know how to send an email.", "fails": "If the notification API is down, they retry from their own queue. The user's action itself still succeeds.", "alternatives": [{"name": "Each team sends its own", "tradeoff": "Quick to start, but users get no single place to turn things off."}]},
+    {"id": "campaigns", "kind": "scheduler", "label": "Campaign scheduler", "col": 0, "row": 3, "what": "Starts large sends at a set time and feeds users in slowly, a few thousand per second.", "why": "Sending 50 million at once would swamp the queues, and also your own site when everyone clicks.", "fails": "It saves how far it got and resumes there.", "alternatives": [{"name": "Use the email provider's campaign tool", "tradeoff": "Less to build, but it does not know your preferences or push channel."}]},
+    {"id": "api", "kind": "service", "label": "Notification API", "col": 1, "row": 2, "what": "Checks the request, drops duplicates, applies the user's settings, and puts one message on each channel's queue.", "why": "Rules live in one place, so no team can forget them.", "fails": "It is stateless, so other copies take over. Callers retry with the same dedupe key.", "alternatives": [{"name": "Consume events from other services", "tradeoff": "Looser coupling, but this service must then know what each event means."}]},
+    {"id": "dedupe", "kind": "cache", "label": "Duplicate check", "col": 1, "row": 1, "what": "Remembers dedupe keys for a day.", "why": "Callers retry, and nobody wants the same alert twice.", "fails": "Accept messages anyway. A rare duplicate is better than a missing security code.", "alternatives": [{"name": "Unique key in a database", "tradeoff": "Survives restarts, but slower and more expensive for data that lives one day."}]},
+    {"id": "prefs", "kind": "nosql-db", "label": "User contact and settings", "col": 3, "row": 2, "what": "Stores email addresses, push tokens, topics turned off, and quiet hours.", "why": "Every send needs this, by user ID, thousands of times a second.", "fails": "Senders wait and retry. Never send without knowing the settings, except for security codes.", "alternatives": [{"name": "SQL database with a cache", "tradeoff": "Works well too. You keep the cache in step with changes."}]},
+    {"id": "pushq", "kind": "queue", "label": "Push queue", "col": 2, "row": 1, "what": "Holds push messages. Urgent and bulk messages have separate lanes, and urgent goes first.", "why": "A campaign of 50 million must not sit in front of a login code.", "fails": "Messages wait in the API's retry path. Durable queues lose nothing that was accepted.", "alternatives": [{"name": "One queue for all channels", "tradeoff": "Less to run, but a slow email provider would hold up push messages."}]},
+    {"id": "emailq", "kind": "queue", "label": "Email queue", "col": 2, "row": 3, "what": "Holds email messages, also with an urgent and a bulk lane.", "why": "Email is slower and has stricter sending limits than push, so it needs its own pace.", "fails": "Emails are delayed. Push is not affected.", "alternatives": [{"name": "A stream", "tradeoff": "Good for replay, but retrying one message without blocking those behind it is harder."}]},
+    {"id": "pushw", "kind": "worker", "label": "Push workers", "col": 3, "row": 1, "what": "Fills in the template, sends it to Apple or Google, and removes tokens they report as dead.", "why": "Provider limits and errors are handled away from the callers.", "fails": "The message returns to the queue after a timeout. After several failures it goes to a separate queue for someone to look at.", "alternatives": [{"name": "Serverless functions", "tradeoff": "No servers to run, but harder to keep under a provider's rate limit."}]},
+    {"id": "emailw", "kind": "worker", "label": "Email workers", "col": 3, "row": 3, "what": "Fills in the template and sends it through the email provider, at the rate it allows.", "why": "Sending too fast gets you throttled or marked as spam.", "fails": "Messages wait in the queue and go out later.", "alternatives": [{"name": "Run your own mail servers", "tradeoff": "No fee per email, but earning a good sender reputation is hard work."}]},
+    {"id": "pushp", "kind": "external", "label": "Apple and Google push", "col": 5, "row": 1, "what": "Delivers push messages to phones.", "why": "It is the only way to reach an app that is closed.", "fails": "Workers back off and retry. Expired messages are dropped, since an old alert is noise.", "alternatives": [{"name": "In-app inbox only", "tradeoff": "Needs no provider, but only reaches people who open the app."}]},
+    {"id": "mailp", "kind": "external", "label": "Email provider", "col": 5, "row": 3, "what": "Delivers email and reports bounces and complaints.", "why": "It has the reputation and tools to stay out of spam folders.", "fails": "Switch urgent mail to a backup provider. Bulk mail can wait.", "alternatives": [{"name": "Two providers at all times", "tradeoff": "Quick failover, but both need steady volume to keep a good reputation."}]},
+    {"id": "tracker", "kind": "service", "label": "Delivery tracker", "col": 4, "row": 2, "what": "Collects results from workers and providers, and stops sending to addresses that bounce.", "why": "Mailing dead addresses hurts your reputation with every email service.", "fails": "Statuses are late. Sending continues.", "alternatives": [{"name": "Let workers write the log", "tradeoff": "One less service, but provider reports still need somewhere to land."}]},
+    {"id": "log", "kind": "nosql-db", "label": "Delivery log", "col": 5, "row": 2, "what": "Records what was sent, when, and what happened to it.", "why": "Support needs to answer the question: did they get the email?", "fails": "Sending continues, but statuses are missing for that period.", "alternatives": [{"name": "Columnar store", "tradeoff": "Better for reports across all messages, slower for looking up one."}]}
+  ],
+  "edges": [
+    {"from": "apps", "to": "api", "label": "notify user"},
+    {"from": "campaigns", "to": "api", "label": "batches of users"},
+    {"from": "api", "to": "dedupe", "label": "seen before?"},
+    {"from": "api", "to": "prefs", "label": "settings"},
+    {"from": "api", "to": "pushq", "label": "push message"},
+    {"from": "api", "to": "emailq", "label": "email message"},
+    {"from": "pushq", "to": "pushw", "label": "urgent first"},
+    {"from": "emailq", "to": "emailw", "label": "urgent first"},
+    {"from": "pushw", "to": "prefs", "label": "tokens"},
+    {"from": "emailw", "to": "prefs", "label": "address"},
+    {"from": "pushw", "to": "pushp", "label": "send"},
+    {"from": "emailw", "to": "mailp", "label": "send"},
+    {"from": "pushw", "to": "tracker", "label": "result"},
+    {"from": "emailw", "to": "tracker", "label": "result"},
+    {"from": "mailp", "to": "tracker", "label": "bounce, complaint"},
+    {"from": "tracker", "to": "prefs", "label": "stop bad address"},
+    {"from": "tracker", "to": "log", "label": "save status"}
+  ],
+  "flows": [
+    {"id": "code", "title": "Send a login code", "steps": [
+      {"from": "apps", "to": "api", "text": "The security service asks for a push message, marked urgent, that expires in 5 minutes."},
+      {"from": "api", "to": "dedupe", "text": "This key is new, so continue."},
+      {"from": "api", "to": "prefs", "text": "Security messages skip quiet hours and topic settings."},
+      {"from": "api", "to": "pushq", "text": "It goes into the urgent lane."},
+      {"from": "api", "to": "apps", "text": "The caller is told it was accepted, not that it was delivered."},
+      {"from": "pushq", "to": "pushw", "text": "A worker takes urgent messages first."},
+      {"from": "pushw", "to": "prefs", "text": "It reads the user's device tokens."},
+      {"from": "pushw", "to": "pushp", "text": "Apple or Google accepts the message."},
+      {"from": "pushw", "to": "tracker", "text": "The worker reports the result."},
+      {"from": "tracker", "to": "log", "text": "The status is saved."}
+    ]},
+    {"id": "campaign", "title": "Send a campaign", "steps": [
+      {"from": "campaigns", "to": "api", "text": "At 9:00 the scheduler starts sending users in batches."},
+      {"from": "api", "to": "dedupe", "text": "A key made of campaign and user means a restart cannot send twice."},
+      {"from": "api", "to": "prefs", "text": "Users who turned off this topic are skipped."},
+      {"from": "api", "to": "emailq", "text": "The rest go into the bulk lane."},
+      {"from": "emailq", "to": "emailw", "text": "Workers take bulk messages when no urgent ones are waiting."},
+      {"from": "emailw", "to": "prefs", "text": "They read the email address."},
+      {"from": "emailw", "to": "mailp", "text": "They send at the rate the provider allows."},
+      {"from": "emailw", "to": "tracker", "text": "They report that it was sent."}
+    ]},
+    {"id": "bounce", "title": "An address no longer exists", "steps": [
+      {"from": "mailp", "to": "tracker", "text": "The provider reports a permanent bounce."},
+      {"from": "tracker", "to": "log", "text": "The status changes from sent to bounced."},
+      {"from": "tracker", "to": "prefs", "text": "The address is marked so nobody mails it again."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Why urgent messages need their own lane", "body": "A campaign puts 50 million messages in the queue. At 14,000 a second it takes an hour to drain. A login code added at the end of that queue arrives an hour late. Two lanes fix it, along with a few workers that only ever take urgent messages."},
+    {"title": "What to do when sending fails", "body": "A timeout or a 5xx error may pass, so wait and retry with longer gaps. A rejected token or address never will, so remove it. A message that fails every time goes to a dead-letter queue instead of blocking others."},
+    {"title": "Can you promise no duplicates?", "body": "Not fully. A worker can send a message and crash before recording it, and then the retry sends it again. The dedupe key catches repeated requests, which are the common case. For the rest, let the phone replace an earlier message that has the same ID."},
+    {"title": "Too many notifications", "body": "If ten people like a photo in a minute, send one message that says so. Hold low-priority events briefly, group them, and cap how many a user gets per day. People who feel spammed turn everything off."}
+  ],
+  "tradeoffs": [
+    {"choice": "A queue per channel", "instead": "One shared queue", "because": "A problem with one provider stays in that channel."},
+    {"choice": "Answer the caller before sending", "instead": "Wait for the provider", "because": "Callers get a fast reply, and a provider outage does not break their feature."},
+    {"choice": "At-least-once sending", "instead": "At-most-once sending", "because": "A rare duplicate is annoying. A missing security code locks someone out."}
+  ],
+  "terms": [
+    {"term": "Push token", "meaning": "An address for one app on one device, issued by Apple or Google. It can change."},
+    {"term": "Dead-letter queue", "meaning": "Where messages go after failing too many times."},
+    {"term": "Bounce", "meaning": "An email the receiving server refused."},
+    {"term": "Dedupe key", "meaning": "An ID from the caller that marks repeated requests as the same one."}
+  ],
+  "practice": {
+    "prompt": "Design a notification service that many internal teams use to send push and email to 50 million users. It handles both login codes and large campaigns, respects user settings, and keeps working when one provider is slow.",
+    "hints": ["A campaign of 50 million is in the queue and someone needs a login code. What happens?", "Email is slow today. Should push be slow too?", "Who should know about a user's quiet hours: every team, or one place?", "The provider says an address is dead. Where should that information go?"],
+    "distractors": [
+      {"id": "x-ws", "kind": "websocket", "label": "WebSocket servers", "whyNot": "These reach only people with the app open. The point here is reaching people who are not using it."},
+      {"id": "x-search", "kind": "search-index", "label": "Search index", "whyNot": "Messages are looked up by ID or user. There is no text search."},
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN", "whyNot": "It caches content that many people download. Each notification is sent once to one person."}
+    ],
+    "optionalNodes": ["log", "campaigns"],
+    "acceptedEdges": [
+      {"from": "pushp", "to": "tracker", "note": "Fine if you collect delivery reports for push too."},
+      {"from": "apps", "to": "pushq", "note": "Works for a small system, but then teams must apply user settings themselves."},
+      {"from": "campaigns", "to": "prefs", "note": "Fine if the scheduler picks users by their settings."},
+      {"from": "api", "to": "log", "note": "Fine if the API records that a message was accepted."}
+    ]
+  },
+  "sources": [
+    {"title": "Firebase: Best practices for managing registration tokens", "url": "https://firebase.google.com/docs/cloud-messaging/manage-tokens"},
+    {"title": "Amazon SQS: Visibility timeout", "url": "https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html"},
+    {"title": "Amazon SQS: Queue types and delivery guarantees", "url": "https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-queue-types.html"}
+  ]
+}

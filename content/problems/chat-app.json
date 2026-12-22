@@ -1,0 +1,130 @@
+{
+  "id": "chat-app",
+  "title": "Chat app",
+  "track": "software",
+  "difficulty": "medium",
+  "summary": "Deliver messages in real time to people on many devices, keep them in order, and never lose one when a phone is offline.",
+  "requirements": {
+    "functional": ["Send messages in direct chats and groups of up to 500 people", "Show new messages right away on every open device", "Load message history on any device", "Notify people who do not have the app open"],
+    "nonFunctional": ["A message reaches online users in under half a second", "Once the sender sees a tick, the message is never lost", "Everyone in a chat sees messages in the same order"]
+  },
+  "estimates": [
+    {"label": "Messages", "value": "about 23,000 per second", "how": "50M daily users x 40 messages = 2B a day / 86,400 seconds"},
+    {"label": "Open connections", "value": "20M at peak", "how": "Assumes 40% of 50M daily users are online at once"},
+    {"label": "Gateway servers", "value": "about 200", "how": "20M connections / 100,000 per server"},
+    {"label": "New message data", "value": "about 400 GB a day", "how": "2B messages x 200 bytes, before replication"}
+  ],
+  "api": [
+    {"method": "WS", "path": "send {chat_id, client_msg_id, text}", "does": "Sends a message over the open socket"},
+    {"method": "WS", "path": "message {chat_id, msg_id, sender_id, text}", "does": "The server pushes a new message to the device"},
+    {"method": "GET", "path": "/chats/{id}/messages?after={msg_id}", "does": "Returns messages the device missed"},
+    {"method": "POST", "path": "/uploads", "does": "Returns a short-lived URL for uploading a photo straight to storage"}
+  ],
+  "dataModel": [
+    {"name": "messages", "fields": ["chat_id + month (partition key)", "msg_id (sort key)", "sender_id", "client_msg_id", "text", "file_url"], "note": "Every read is a range of one chat in order, so the chat is the partition. The month keeps old, busy chats from growing one partition forever."},
+    {"name": "members", "fields": ["chat_id", "user_id", "joined_at", "last_read_msg_id"], "note": "Unread counts come from last_read_msg_id, not from a flag on each message."},
+    {"name": "sessions", "fields": ["user_id", "device_id", "gateway_id", "expires_at"], "note": "Refreshed by heartbeats. Stale rows expire on their own."}
+  ],
+  "nodes": [
+    {"id": "sender", "kind": "client", "label": "Sender's phone", "col": 0, "row": 1, "what": "Shows the message at once, sends it with an ID it made up, and waits for confirmation.", "why": "The ID lets the server spot a retry of the same message.", "fails": "On a bad connection the message shows as pending and is sent again. The ID prevents a duplicate.", "alternatives": [{"name": "Web browser", "tradeoff": "Same protocol, but closing the tab drops the socket, so it leans more on notifications."}]},
+    {"id": "receiver", "kind": "client", "label": "Recipient's phone", "col": 0, "row": 3, "what": "Keeps a socket open while the app is in use and remembers the last message it saw in each chat.", "why": "The last seen ID is all it needs to catch up after being offline.", "fails": "When it reconnects, it asks for everything after its last seen message. Nothing depends on having been online.", "alternatives": [{"name": "Polling every few seconds", "tradeoff": "No open sockets, but slower delivery and mostly empty requests."}]},
+    {"id": "files", "kind": "object-storage", "label": "Photo storage", "col": 1, "row": 0, "what": "Stores photos and videos. The phone uploads straight to it with a short-lived URL.", "why": "Large files would clog the servers that carry small messages.", "fails": "Text still works. Photos show as failed and can be retried.", "alternatives": [{"name": "Send files through the chat service", "tradeoff": "Simpler permissions, but every large upload ties up a chat server."}]},
+    {"id": "gateway", "kind": "websocket", "label": "Connection gateway", "col": 1, "row": 2, "what": "Holds millions of open sockets and passes messages in both directions. It has no chat logic.", "why": "The server needs a way to reach a phone that did not just ask for something.", "fails": "Its 100,000 phones reconnect to other gateways after a random delay, then fetch what they missed.", "alternatives": [{"name": "Server-sent events", "tradeoff": "Works over plain HTTP, but only server to client. Sending needs separate requests."}, {"name": "Long polling", "tradeoff": "Works almost everywhere, with more overhead per message."}]},
+    {"id": "chat", "kind": "service", "label": "Chat service", "col": 2, "row": 1, "what": "Checks membership, gives the message an ID, saves it, and confirms it to the sender.", "why": "It is the one place that decides whether a message exists and where it goes in the order.", "fails": "It is stateless, so another copy takes over. The phone retries anything not confirmed.", "alternatives": [{"name": "Put this logic in the gateway", "tradeoff": "One less hop, but every deploy would drop live connections."}]},
+    {"id": "members", "kind": "sql-db", "label": "Chats and members", "col": 2, "row": 0, "what": "Stores who is in each chat and how far each person has read.", "why": "Membership is relational and must be correct. Someone removed from a group should stop getting messages.", "fails": "The chat service can use a short-lived cache of members. Joining and leaving are paused.", "alternatives": [{"name": "Store members with the messages", "tradeoff": "One database, but finding all chats for a user needs a second copy keyed by user."}]},
+    {"id": "store", "kind": "nosql-db", "label": "Message store", "col": 3, "row": 0, "what": "The permanent record of every message, grouped by chat and sorted by ID.", "why": "Writes are heavy and reads are always a slice of one chat, which wide-column stores such as Cassandra handle well.", "fails": "Replicas on other machines keep serving. If too few are left, sends stay pending instead of being lost.", "alternatives": [{"name": "Sharded PostgreSQL", "tradeoff": "Familiar and strict, but you manage the shards yourself at 400 GB a day."}]},
+    {"id": "events", "kind": "stream", "label": "New message stream", "col": 3, "row": 1, "what": "Carries saved messages to the delivery workers, split by chat so each chat stays in order.", "why": "The sender gets a tick as soon as the message is saved, however many people must receive it.", "fails": "Messages are already saved, so phones can still fetch them. Live delivery pauses until the stream is back.", "alternatives": [{"name": "Deliver inside the send request", "tradeoff": "Simpler for small chats, but a 500-person group makes the sender wait."}]},
+    {"id": "delivery", "kind": "worker", "label": "Delivery workers", "col": 3, "row": 2, "what": "Looks up where each recipient is connected and sends the message to those gateways. If nobody is connected, asks for a push notification.", "why": "One message in a 500-person group becomes up to 500 deliveries.", "fails": "Another worker picks up its share of the stream. Some messages may be sent twice, so phones drop IDs they already have.", "alternatives": [{"name": "Gateways subscribe to chats", "tradeoff": "The gateway asks for the chats its users are in, which avoids lookups for very large groups."}]},
+    {"id": "sessions", "kind": "cache", "label": "Session registry", "col": 2, "row": 3, "what": "Maps each user to the gateways their devices are connected to.", "why": "There are about 200 gateways, and a message must reach the right one.", "fails": "Delivery cannot find anyone, so it falls back to push notifications. Phones re-register with their next heartbeat.", "alternatives": [{"name": "Assign users to gateways by hash", "tradeoff": "No registry, but adding a gateway forces many users to reconnect."}]},
+    {"id": "push", "kind": "worker", "label": "Push sender", "col": 4, "row": 2, "what": "Builds a short notification and sends it to Apple or Google.", "why": "Phones close background sockets to save battery, so offline users can only be reached this way.", "fails": "Notifications arrive late. The messages are waiting when the user opens the app.", "alternatives": [{"name": "Shared notification service", "tradeoff": "Better once other features also need push."}]},
+    {"id": "provider", "kind": "external", "label": "Apple and Google push", "col": 5, "row": 2, "what": "Delivers the notification to the phone's operating system.", "why": "Only the platform owner can wake an app that is not running.", "fails": "No notification appears. Opening the app still shows everything.", "alternatives": [{"name": "SMS", "tradeoff": "Reaches any phone, but costs money per message."}]}
+  ],
+  "edges": [
+    {"from": "sender", "to": "gateway", "label": "WebSocket"},
+    {"from": "receiver", "to": "gateway", "label": "WebSocket"},
+    {"from": "sender", "to": "files", "label": "upload photo"},
+    {"from": "gateway", "to": "chat", "label": "send, fetch"},
+    {"from": "gateway", "to": "sessions", "label": "who is here"},
+    {"from": "chat", "to": "members", "label": "check membership"},
+    {"from": "chat", "to": "store", "label": "save message"},
+    {"from": "chat", "to": "events", "label": "new message"},
+    {"from": "events", "to": "delivery", "label": "per chat, in order"},
+    {"from": "delivery", "to": "sessions", "label": "find devices"},
+    {"from": "delivery", "to": "gateway", "label": "push to device"},
+    {"from": "delivery", "to": "push", "label": "user is offline"},
+    {"from": "push", "to": "provider", "label": "notification"}
+  ],
+  "flows": [
+    {"id": "online", "title": "Message to someone online", "steps": [
+      {"from": "sender", "to": "gateway", "text": "The phone sends the message with its own ID."},
+      {"from": "gateway", "to": "chat", "text": "The gateway passes it to any chat server."},
+      {"from": "chat", "to": "members", "text": "The server checks that the sender is in this chat and gets the list of members."},
+      {"from": "chat", "to": "store", "text": "It assigns the next message ID and saves the message."},
+      {"from": "chat", "to": "events", "text": "It publishes the saved message with the list of recipients."},
+      {"from": "chat", "to": "gateway", "text": "It confirms the message."},
+      {"from": "gateway", "to": "sender", "text": "The sender sees one tick."},
+      {"from": "events", "to": "delivery", "text": "A worker picks up the message."},
+      {"from": "delivery", "to": "sessions", "text": "It looks up which gateway holds the recipient's socket."},
+      {"from": "delivery", "to": "gateway", "text": "It sends the message to that gateway."},
+      {"from": "gateway", "to": "receiver", "text": "The message appears on the recipient's phone."}
+    ]},
+    {"id": "offline", "title": "Recipient is offline", "steps": [
+      {"from": "events", "to": "delivery", "text": "A worker picks up the message."},
+      {"from": "delivery", "to": "sessions", "text": "The recipient has no live session."},
+      {"from": "delivery", "to": "push", "text": "It asks for a push notification."},
+      {"from": "push", "to": "provider", "text": "Apple or Google shows it on the phone."},
+      {"from": "receiver", "to": "gateway", "text": "The user opens the app and it connects, sending its last seen message ID."},
+      {"from": "gateway", "to": "sessions", "text": "The gateway records where this device is."},
+      {"from": "gateway", "to": "chat", "text": "It asks for everything after that ID."},
+      {"from": "chat", "to": "store", "text": "One range read returns the missed messages."},
+      {"from": "chat", "to": "gateway", "text": "The server sends them back in order."},
+      {"from": "gateway", "to": "receiver", "text": "The chat is up to date."}
+    ]},
+    {"id": "photo", "title": "Send a photo", "steps": [
+      {"from": "sender", "to": "files", "text": "The phone uploads the photo straight to storage with a short-lived URL."},
+      {"from": "sender", "to": "gateway", "text": "It sends a normal message that contains the file's address."},
+      {"from": "gateway", "to": "chat", "text": "From here it is delivered like any other message."},
+      {"from": "chat", "to": "store", "text": "Only the address is saved with the message."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Keeping messages in order", "body": "Phone clocks are wrong, so do not sort by them. The server gives each message an ID that starts with the time and ends with a sequence number, so IDs sort by when they were created. Servers' clocks also differ slightly. If strict order matters, send all messages of one chat through the same server and let it number them 1, 2, 3."},
+    {"title": "Sent, delivered, read", "body": "One tick means saved on the server. Two means a device confirmed it received the message. Read means the user opened the chat. The last two are small events that travel the same path back. In large groups, store one last-read position per person instead of a receipt per message."},
+    {"title": "Everyone reconnects at once", "body": "When a gateway dies, 100,000 phones notice within seconds. If they all reconnect immediately, they can overload the gateways that are left. Each phone waits a random time first, and doubles that wait after every failure."},
+    {"title": "Very large channels", "body": "For a channel with 100,000 members, a lookup and a send per member is wasteful. Flip it around: each gateway subscribes to the channels its users have open. The message is then sent once per gateway, not once per person."}
+  ],
+  "tradeoffs": [
+    {"choice": "Save first, then deliver", "instead": "Deliver first, save in the background", "because": "A message that was shown and then lost is worse than one that arrives a few milliseconds later."},
+    {"choice": "WebSockets", "instead": "Polling", "because": "Messages are frequent and flow both ways, so an open connection costs less than constant asking."},
+    {"choice": "At-least-once delivery", "instead": "Exactly-once delivery", "because": "Sending twice and dropping repeats by ID is simple. True exactly-once across phones and networks is not."}
+  ],
+  "terms": [
+    {"term": "WebSocket", "meaning": "A connection that stays open so both sides can send at any time."},
+    {"term": "Heartbeat", "meaning": "A small message sent on a timer to prove a connection is still alive."},
+    {"term": "Partition key", "meaning": "The part of a key that decides which machine stores the row."},
+    {"term": "At-least-once", "meaning": "Every message arrives, but some may arrive twice."}
+  ],
+  "practice": {
+    "prompt": "Design a chat app for 50 million daily users. Messages appear within half a second for people who are online, are never lost for people who are not, and stay in order in each chat.",
+    "hints": ["How does a server reach a phone that has not asked for anything?", "There are 200 servers holding connections. How do you find the right one?", "At what point is it safe to tell the sender that the message was sent?", "What does a phone need to remember to catch up after a flight?"],
+    "distractors": [
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN for messages", "whyNot": "Messages are private and new every time, so there is nothing to cache at the edge."},
+      {"id": "x-search", "kind": "search-index", "label": "Search index", "whyNot": "Searching old messages is a fine feature, but nothing here asks for it, and it does not help delivery."},
+      {"id": "x-cron", "kind": "scheduler", "label": "Polling scheduler", "whyNot": "Checking for new messages on a timer adds delay. Delivery should start when the message is saved."},
+      {"id": "x-lake", "kind": "object-storage", "label": "Message archive in files", "whyNot": "Object storage has no fast way to read the last 50 messages of a chat."}
+    ],
+    "optionalNodes": ["files"],
+    "acceptedEdges": [
+      {"from": "chat", "to": "sessions", "note": "Fine for small chats, where the chat service can find recipients itself."},
+      {"from": "delivery", "to": "members", "note": "Fine if workers look up members instead of getting them in the event."},
+      {"from": "chat", "to": "delivery", "note": "Fine if a direct call replaces the stream at small scale."},
+      {"from": "provider", "to": "receiver", "note": "Correct in real life. The provider reaches the phone directly."},
+      {"from": "receiver", "to": "files", "note": "Fine. The recipient downloads photos from storage."}
+    ]
+  },
+  "sources": [
+    {"title": "Discord: How Discord stores trillions of messages", "url": "https://discord.com/blog/how-discord-stores-trillions-of-messages"},
+    {"title": "Slack: Real-time messaging", "url": "https://slack.engineering/real-time-messaging/"},
+    {"title": "MDN: The WebSocket API", "url": "https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API"}
+  ]
+}

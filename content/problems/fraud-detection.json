@@ -1,0 +1,132 @@
+{
+  "id": "fraud-detection",
+  "title": "Payment fraud detection",
+  "track": "ai",
+  "difficulty": "hard",
+  "summary": "Decide in a tenth of a second if a card payment is fraud, using patterns that change weekly and answers that arrive weeks late.",
+  "requirements": {
+    "functional": ["Approve, block, or ask for extra proof on every payment", "Let analysts look into unclear payments", "Let analysts add a rule within minutes", "Give a reason for each decision"],
+    "nonFunctional": ["A decision within 100 ms, since a shopper is waiting", "Stop most fraud while blocking at most about 0.1% of honest payments", "If the model fails, payments must go on"]
+  },
+  "estimates": [
+    {"label": "Payments", "value": "about 230 per second, 1,000 at peak", "how": "20M a day / 86,400 seconds, with peaks at over 4 times that"},
+    {"label": "Time budget", "value": "about 50 ms of 100", "how": "5 ms rules + 10 ms features + 15 ms model + 20 ms network"},
+    {"label": "Fraud", "value": "about 20,000 a day", "how": "0.1% of 20M"},
+    {"label": "Honest people blocked", "value": "about 20,000 a day", "how": "0.1% of 19.98M. Even a good system blocks about as many honest people as there are thieves."},
+    {"label": "Block above", "value": "8% chance of fraud", "how": "Fraud costs $115 (goods and fee), and a lost sale costs $10. The two balance at 10 / (10 + 115)."},
+    {"label": "Live features", "value": "about 50 GB", "how": "100M cards x 500 bytes"}
+  ],
+  "api": [
+    {"method": "POST", "path": "/score", "does": "Takes a payment and returns approve, block, or verify, with reasons"},
+    {"method": "PUT", "path": "/rules/{id}", "does": "Adds or changes a rule. It can run in test mode first."},
+    {"method": "POST", "path": "/cases/{id}/decision", "does": "Records what an analyst decided"}
+  ],
+  "dataModel": [
+    {"name": "card_features", "fields": ["card token (key)", "payments in the last 10 minutes", "countries in the last day", "average amount", "first seen"], "note": "Updated within a second or so of each payment."},
+    {"name": "scored_payments", "fields": ["payment_id", "features as the model saw them", "score", "rules hit", "action", "time"], "note": "Saving the exact inputs is what makes honest training data."},
+    {"name": "labels", "fields": ["payment_id", "fraud: yes or no", "source: bank or analyst", "received_at"], "note": "Often comes weeks after the payment."}
+  ],
+  "nodes": [
+    {"id": "pay", "kind": "service", "label": "Checkout", "col": 0, "row": 1, "what": "Asks for a score before it charges the card.", "why": "Stopping fraud before the charge is much cheaper than getting the money back.", "fails": "The shopper waits a bit longer, then checkout goes on under its fallback rule.", "alternatives": [{"name": "Check after the charge", "tradeoff": "No delay for the shopper, but the goods may be gone."}]},
+    {"id": "scorer", "kind": "service", "label": "Scoring service", "col": 1, "row": 1, "what": "Collects the inputs, runs rules and the model, and turns the score into a decision.", "why": "The model gives a chance of fraud. What to do about it is a business choice, so it lives here.", "fails": "Checkout waits at most 100 ms, then approves small amounts and asks for extra proof on large ones.", "alternatives": [{"name": "Model inside checkout", "tradeoff": "One less call, but every model update means deploying checkout."}]},
+    {"id": "rules", "kind": "guardrail", "label": "Rules engine", "col": 1, "row": 0, "what": "Runs simple rules written by people, such as 'block this stolen card list'.", "why": "A new attack can be stopped in minutes. Training a model takes at least hours.", "fails": "Use the last rules held in memory. The model still runs.", "alternatives": [{"name": "Model only", "tradeoff": "Less to maintain, but nothing you can do while an attack is under way."}]},
+    {"id": "model", "kind": "model-server", "label": "Fraud model", "col": 3, "row": 0, "what": "Reads hundreds of inputs and returns the chance that this payment is fraud, in about 15 ms.", "why": "It weighs many weak signals together, which no set of rules does well.", "fails": "Decide by rules alone and send more payments to review. More fraud gets through for a while.", "alternatives": [{"name": "Boosted trees", "tradeoff": "Quick to train, easy to explain, and hard to beat on this kind of data."}, {"name": "Deep network", "tradeoff": "Improves with huge amounts of data, but is harder to explain."}]},
+    {"id": "features", "kind": "feature-store", "label": "Live features", "col": 2, "row": 1, "what": "Holds up-to-date numbers per card, device, and shop, such as payments in the last 10 minutes. Model inputs like these are called features.", "why": "One payment looks normal. Ten in five minutes do not. Only history shows that.", "fails": "Score with what is in the payment itself, and be more careful with large amounts.", "alternatives": [{"name": "Compute from the payments database", "tradeoff": "Always exact, but counting rows for each payment is too slow at peak."}]},
+    {"id": "txns", "kind": "stream", "label": "Scored payments", "col": 1, "row": 2, "what": "Carries each payment with its inputs, score, and decision.", "why": "One record feeds the live counts, the training data, and any alerts.", "fails": "Counts stop updating, and fast repeat attacks are harder to see. Decisions continue.", "alternatives": [{"name": "Write to each store directly", "tradeoff": "Fewer parts, but a slow store would slow down scoring."}]},
+    {"id": "agg", "kind": "worker", "label": "Live counters", "col": 2, "row": 2, "what": "Updates counts and averages over the last minutes, hours, and days.", "why": "Thieves test many cards within minutes, so yesterday's numbers are too old.", "fails": "It restarts from its last saved position and catches up.", "alternatives": [{"name": "Hourly job", "tradeoff": "Much simpler, but misses attacks that last 10 minutes."}]},
+    {"id": "lake", "kind": "object-storage", "label": "History with labels", "col": 2, "row": 3, "what": "Stores every scored payment. The true answer is added when it is known.", "why": "A model can only learn from payments where the outcome is known.", "fails": "Training waits. Live scoring is not affected.", "alternatives": [{"name": "Data warehouse", "tradeoff": "Easier for analysts to query, and also a good choice."}]},
+    {"id": "trainer", "kind": "worker", "label": "Training job", "col": 3, "row": 2, "what": "Trains a new model each day, compares it with the live one, and publishes it if it is better.", "why": "Thieves change tactics when the old ones stop working.", "fails": "The current model stays. It gets worse over weeks, not hours.", "alternatives": [{"name": "Train when quality drops", "tradeoff": "Less computing, but the drop shows up weeks late, along with the labels."}]},
+    {"id": "banks", "kind": "external", "label": "Banks and card networks", "col": 3, "row": 3, "what": "Report which payments the real cardholders said were not theirs, called chargebacks.", "why": "It is the closest thing to the truth about fraud.", "fails": "Labels are late. Rely on analysts and on early warnings from the card networks.", "alternatives": [{"name": "Customer complaints only", "tradeoff": "Faster, but misses most cases."}]},
+    {"id": "review", "kind": "queue", "label": "Review queue", "col": 0, "row": 2, "what": "Lists unclear, high-value payments, with the largest possible loss first.", "why": "A person can call the customer or check an address. A model cannot.", "fails": "Held payments wait. After a time limit, they are approved or refunded.", "alternatives": [{"name": "Ask the shopper for proof", "tradeoff": "A code from the bank settles most cases without staff."}]},
+    {"id": "analyst", "kind": "client", "label": "Fraud analyst", "col": 0, "row": 3, "what": "Looks into cases, decides, and spots new patterns.", "why": "They understand a new kind of attack before there is any training data for it.", "fails": "Fewer cases get a careful look. Rules and model continue.", "alternatives": [{"name": "Outside fraud team", "tradeoff": "Available around the clock, but knows your customers less well."}]}
+  ],
+  "edges": [
+    {"from": "pay", "to": "scorer", "label": "is this fraud?"},
+    {"from": "scorer", "to": "rules", "label": "any rule hit?"},
+    {"from": "scorer", "to": "features", "label": "card history"},
+    {"from": "scorer", "to": "model", "label": "chance of fraud"},
+    {"from": "scorer", "to": "txns", "label": "inputs + decision"},
+    {"from": "scorer", "to": "review", "label": "unclear"},
+    {"from": "review", "to": "analyst", "label": "largest loss first"},
+    {"from": "txns", "to": "agg", "label": "each payment"},
+    {"from": "agg", "to": "features", "label": "new counts"},
+    {"from": "txns", "to": "lake", "label": "keep everything"},
+    {"from": "banks", "to": "lake", "label": "was it fraud?"},
+    {"from": "analyst", "to": "lake", "label": "was it fraud?"},
+    {"from": "lake", "to": "trainer", "label": "labeled payments"},
+    {"from": "trainer", "to": "model", "label": "better model"}
+  ],
+  "flows": [
+    {"id": "score", "title": "Score a payment", "steps": [
+      {"from": "pay", "to": "scorer", "text": "A shopper buys a $900 phone."},
+      {"from": "scorer", "to": "rules", "text": "No blocking rule applies."},
+      {"from": "scorer", "to": "features", "text": "This card made 6 payments in 10 minutes, and usually makes 2 a week."},
+      {"from": "scorer", "to": "model", "text": "The model looks at 300 inputs."},
+      {"from": "model", "to": "scorer", "text": "The chance of fraud is 34%, mostly because of the speed and a new device."},
+      {"from": "scorer", "to": "pay", "text": "That is well above 8%, so block it. All of this took about 50 ms."},
+      {"from": "scorer", "to": "txns", "text": "The inputs, score, and decision are recorded."},
+      {"from": "txns", "to": "agg", "text": "The counters include this attempt."},
+      {"from": "agg", "to": "features", "text": "The next payment with this card looks even more suspicious."}
+    ]},
+    {"id": "review", "title": "An unclear payment", "steps": [
+      {"from": "pay", "to": "scorer", "text": "A $2,000 order comes from a regular customer in a new country."},
+      {"from": "scorer", "to": "model", "text": "The chance of fraud is 7%, just under the limit."},
+      {"from": "scorer", "to": "review", "text": "The amount is high, so a person should look before the goods are sent."},
+      {"from": "review", "to": "analyst", "text": "The analyst sees that the customer booked a flight there."},
+      {"from": "analyst", "to": "lake", "text": "They mark it as honest, which also helps training."}
+    ]},
+    {"id": "learn", "title": "Learn from late answers", "steps": [
+      {"from": "txns", "to": "lake", "text": "Every payment is saved with the inputs the model saw."},
+      {"from": "banks", "to": "lake", "text": "Four weeks later, a cardholder reports one of them as fraud."},
+      {"from": "lake", "to": "trainer", "text": "The job trains on payments old enough for reports to have come in."},
+      {"from": "trainer", "to": "model", "text": "The new model first runs beside the old one without deciding anything. It goes live once it does better."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Why 99.9% accuracy means nothing", "body": "Only 1 payment in 1,000 is fraud. A model that says 'never fraud' is right 99.9% of the time and catches nobody. Look at two numbers instead: of the payments you blocked, how many were fraud (precision), and of all the fraud, how much did you block (recall)? Improving one usually hurts the other, so choose the balance by what each mistake costs."},
+    {"title": "Setting the limit by cost", "body": "Say a missed fraud costs $115 and blocking an honest shopper costs $10 in lost profit. Block when the expected loss from fraud is larger: p x 115 > (1 - p) x 10, which gives p above 8%. For more expensive goods the limit moves. This works only if the model's percentages are real: of the payments it scores at 8%, about 8% should turn out to be fraud."},
+    {"title": "Do not let the model see the future", "body": "In training you know how the story ended. If a feature includes anything from after the payment, such as this card's total chargebacks as of today, the model looks brilliant in tests and fails live. Save the inputs at the moment of each decision, or look up what each value was at that time. This is called a point-in-time join."},
+    {"title": "You never learn about blocked payments", "body": "If you block a payment, you never find out if it was honest. Trained only on approved ones, the model gets blind spots. A common fix is to let a tiny random share of payments through that would have been blocked, and treat the losses as the cost of learning. Combine that with asking for proof, which gives an answer without a loss."}
+  ],
+  "tradeoffs": [
+    {"choice": "Rules and a model", "instead": "Only one of them", "because": "Rules react within minutes, and the model catches what nobody wrote a rule for."},
+    {"choice": "Approve small payments when scoring is down", "instead": "Block everything", "because": "An outage that stops all sales costs far more than a few minutes of fraud."},
+    {"choice": "Live counters", "instead": "Daily numbers", "because": "Card testing attacks are over within minutes."}
+  ],
+  "terms": [
+    {"term": "Feature", "meaning": "One input to a model, such as the number of payments in the last 10 minutes."},
+    {"term": "Feature store", "meaning": "A place that keeps features for live use and for training."},
+    {"term": "Label", "meaning": "The true answer for an example, here whether a payment was fraud."},
+    {"term": "Chargeback", "meaning": "When a cardholder disputes a payment and the bank takes the money back."},
+    {"term": "Precision", "meaning": "Of the payments that were blocked, the share that were fraud."},
+    {"term": "Recall", "meaning": "Of all the fraud, the share that was blocked."},
+    {"term": "Boosted trees", "meaning": "A model made of many small decision trees, each one fixing mistakes of those before it."},
+    {"term": "Shadow mode", "meaning": "Running a new model on real traffic without using its decisions."},
+    {"term": "Point-in-time join", "meaning": "Matching each past event with the values as they were at that moment."}
+  ],
+  "practice": {
+    "prompt": "Design fraud checks for a payment company with 20 million payments a day. Decide within 100 ms, catch thieves who test many cards in a few minutes, let analysts react to new tricks the same hour, and never stop sales because the model is down.",
+    "hints": ["What do you need to know about a card's last 10 minutes, and who keeps that up to date?", "A new attack starts now. A new model takes a day. What can you do in the meantime?", "You find out a month later that a payment was fraud. What must you have saved to learn from it?", "The model does not answer. What does checkout do?"],
+    "distractors": [
+      {"id": "x-llm", "kind": "llm", "label": "Language model", "whyNot": "It takes too long for this budget, and the input is numbers in a table, which smaller models handle better."},
+      {"id": "x-batch", "kind": "scheduler", "label": "Nightly fraud scan", "whyNot": "By morning the goods are gone. The decision has to come before the charge."},
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN", "whyNot": "Every payment is different and private. Nothing can be cached."},
+      {"id": "x-emb", "kind": "embedding-model", "label": "Text embedding model", "whyNot": "The strongest signals are counts, amounts, and places, not the meaning of text."}
+    ],
+    "optionalNodes": ["review", "analyst"],
+    "acceptedEdges": [
+      {"from": "analyst", "to": "rules", "note": "Fine, and expected. Analysts write the rules."},
+      {"from": "features", "to": "model", "note": "Fine if the model server fetches the features itself."},
+      {"from": "scorer", "to": "agg", "note": "Fine if the scorer updates counts directly."},
+      {"from": "features", "to": "lake", "note": "Fine if past feature values are kept for training."},
+      {"from": "banks", "to": "txns", "note": "Fine if chargebacks arrive as events."},
+      {"from": "agg", "to": "lake", "note": "Fine if the counting job also saves history."},
+      {"from": "trainer", "to": "features", "note": "Fine if training reads past values from the feature store."}
+    ]
+  },
+  "sources": [
+    {"title": "Stripe: How we built it, Stripe Radar", "url": "https://stripe.dev/blog/how-we-built-it-stripe-radar"},
+    {"title": "Stripe: A primer on machine learning for fraud detection", "url": "https://stripe.com/guides/primer-on-machine-learning-for-fraud-protection"},
+    {"title": "Google: Rules of machine learning", "url": "https://developers.google.com/machine-learning/guides/rules-of-ml/"}
+  ]
+}

@@ -1,0 +1,119 @@
+{
+  "id": "semantic-search",
+  "title": "Semantic product search",
+  "track": "ai",
+  "difficulty": "medium",
+  "summary": "Search 20 million products by what people mean, not just the words they type, and swap in better models without downtime.",
+  "requirements": {
+    "functional": ["Find products that match the meaning of a query", "Still find exact names and part numbers", "Filter by price, size, and stock", "Show changes to products within a minute"],
+    "nonFunctional": ["Results in under 200 ms", "Handle 2,000 searches per second", "Move to a new model with no downtime"]
+  },
+  "estimates": [
+    {"label": "Vectors at full size", "value": "about 61 GB", "how": "20M products x 768 numbers x 4 bytes"},
+    {"label": "Vectors made smaller", "value": "about 15 GB", "how": "The same with 1 byte per number, for a small loss in accuracy"},
+    {"label": "Links in the index", "value": "about 2.6 GB", "how": "20M x 32 links x 4 bytes"},
+    {"label": "Reranking work", "value": "about 60,000 pairs per second", "how": "2,000 searches x 60% not cached x 50 products each"},
+    {"label": "Time for a full rebuild", "value": "about 5.6 hours", "how": "20M products / 1,000 per second = 20,000 seconds"}
+  ],
+  "api": [
+    {"method": "GET", "path": "/search?q={text}&max_price={n}", "does": "Returns ranked products"},
+    {"method": "PUT", "path": "/products/{id}", "does": "Updates a product in the catalog"},
+    {"method": "POST", "path": "/search/clicks", "does": "Records which result was clicked"}
+  ],
+  "dataModel": [
+    {"name": "products", "fields": ["product_id (key)", "title", "description", "price", "in_stock", "version"], "note": "The source of truth. Both indexes are built from it and can be thrown away."},
+    {"name": "vector_entry", "fields": ["product_id", "vector", "model_version", "price", "in_stock"], "note": "Vectors from different models cannot be compared, so the model version is part of the index name."},
+    {"name": "judgments", "fields": ["query", "product_id", "how relevant: 0 to 3"], "note": "A few thousand pairs rated by people or taken from clicks. Used to compare versions."}
+  ],
+  "nodes": [
+    {"id": "shopper", "kind": "client", "label": "Shopper", "col": 0, "row": 1, "what": "Types what they want, such as 'warm jacket for hiking', and picks from the results.", "why": "People describe what they need. They do not know the words in your catalog.", "fails": "They see an error and can browse by category.", "alternatives": [{"name": "Chat interface", "tradeoff": "Good for vague needs, but slower when someone knows what they want."}]},
+    {"id": "clicks", "kind": "monitoring", "label": "Search quality dashboard", "col": 0, "row": 0, "what": "Tracks clicks, searches with no result, and searches that people immediately reword.", "why": "Search can get worse with no errors at all. Only behavior shows it.", "fails": "Search works, but you cannot see if it is any good.", "alternatives": [{"name": "Ask people to rate results", "tradeoff": "Clear answers, but only for a small sample."}]},
+    {"id": "api", "kind": "service", "label": "Search service", "col": 1, "row": 1, "what": "Runs both searches at the same time, merges the results, and sends the best ones to be reranked.", "why": "Each search is good at different queries, so the results are combined.", "fails": "Other copies take over. If one search is slow, it answers with the other.", "alternatives": [{"name": "Pick one search per query", "tradeoff": "Cheaper, but guessing the type of query is often wrong."}]},
+    {"id": "qcache", "kind": "cache", "label": "Query cache", "col": 1, "row": 0, "what": "Stores results of common searches for a minute.", "why": "A small set of searches makes up a large share of traffic.", "fails": "All searches run in full, so the rest must be able to handle that.", "alternatives": [{"name": "Cache only the query's vector", "tradeoff": "Saves the model call, while results and stock stay current."}]},
+    {"id": "rerank", "kind": "reranker", "label": "Reranker", "col": 2, "row": 0, "what": "A model that reads the query and one product together and scores the match. It reorders the top 50.", "why": "Reading both together catches details that comparing vectors misses, such as 'without hood'.", "fails": "Skip it and use the merged order. Results are a little worse.", "alternatives": [{"name": "Ranking on clicks and sales", "tradeoff": "Learns what people buy, but needs plenty of data for each query."}]},
+    {"id": "embed", "kind": "embedding-model", "label": "Embedding model", "col": 4, "row": 1, "what": "Turns a query or a product into a vector: 768 numbers that stand for its meaning.", "why": "'Warm jacket' and 'insulated parka' share no words, but get similar vectors.", "fails": "Keyword search carries on alone. New products wait for a vector.", "alternatives": [{"name": "Synonym lists", "tradeoff": "Easy to control, but someone must write and maintain every pair."}]},
+    {"id": "vector", "kind": "vector-db", "label": "Vector index", "col": 2, "row": 2, "what": "Finds the products with vectors closest to the query's, within the filters.", "why": "Comparing with all 20 million on every search is too slow. The index checks a few thousand and finds nearly all of the best.", "fails": "Keyword results are shown. A replica takes over, or the index is rebuilt from the catalog.", "alternatives": [{"name": "Exact comparison on GPUs", "tradeoff": "Never misses a match, but costs much more at this size."}]},
+    {"id": "keyword", "kind": "search-index", "label": "Keyword index", "col": 1, "row": 2, "what": "Finds products that contain the typed words.", "why": "For 'XJ-450 filter', only the exact part will do.", "fails": "Vector results are shown, but part numbers may not be found.", "alternatives": [{"name": "Database text search", "tradeoff": "Fine for thousands of products, slow and basic for millions."}]},
+    {"id": "catalog", "kind": "sql-db", "label": "Product catalog", "col": 0, "row": 3, "what": "Holds the true title, price, and stock of each product.", "why": "Search indexes are copies made for finding things. They should never be the original.", "fails": "Search keeps working from the indexes, but updates stop.", "alternatives": [{"name": "Document store", "tradeoff": "Flexible fields per category, with weaker checks on the data."}]},
+    {"id": "changes", "kind": "stream", "label": "Product changes", "col": 1, "row": 3, "what": "Lists every change to the catalog, in order.", "why": "Both indexes must see the same changes, even if one was down for a while.", "fails": "Indexes fall behind. The backlog is processed once it is back.", "alternatives": [{"name": "Write to the indexes from the catalog service", "tradeoff": "No stream, but a crash between writes leaves them different."}]},
+    {"id": "indexer", "kind": "worker", "label": "Indexer", "col": 2, "row": 3, "what": "Takes each change, gets a vector if the text changed, and updates both indexes.", "why": "A price change needs no new vector, so most updates are cheap.", "fails": "Another copy continues from the last saved position. Repeating an update does no harm.", "alternatives": [{"name": "Rebuild everything each night", "tradeoff": "Simple and always consistent, but stock would be a day old."}]}
+  ],
+  "edges": [
+    {"from": "shopper", "to": "api", "label": "query"},
+    {"from": "shopper", "to": "clicks", "label": "clicks, rewording"},
+    {"from": "api", "to": "qcache", "label": "seen recently?"},
+    {"from": "api", "to": "embed", "label": "query to vector"},
+    {"from": "api", "to": "vector", "label": "by meaning"},
+    {"from": "api", "to": "keyword", "label": "by words"},
+    {"from": "api", "to": "rerank", "label": "reorder top 50"},
+    {"from": "catalog", "to": "changes", "label": "every edit"},
+    {"from": "changes", "to": "indexer", "label": "in order"},
+    {"from": "indexer", "to": "embed", "label": "product to vector"},
+    {"from": "indexer", "to": "vector", "label": "update"},
+    {"from": "indexer", "to": "keyword", "label": "update"}
+  ],
+  "flows": [
+    {"id": "search", "title": "A search", "steps": [
+      {"from": "shopper", "to": "api", "text": "The shopper types 'warm jacket for hiking under 100'."},
+      {"from": "api", "to": "qcache", "text": "The query is not in the cache."},
+      {"from": "api", "to": "embed", "text": "The text becomes a vector in about 10 ms."},
+      {"from": "api", "to": "vector", "text": "The index returns the 100 closest products under 100 dollars that are in stock."},
+      {"from": "api", "to": "keyword", "text": "At the same time, keyword search returns its best 100."},
+      {"from": "api", "to": "rerank", "text": "The two lists are merged by rank, and the top 50 are scored against the query."},
+      {"from": "api", "to": "qcache", "text": "The result is kept for a minute."},
+      {"from": "api", "to": "shopper", "text": "The shopper sees insulated parkas, even though none say 'warm jacket'."},
+      {"from": "shopper", "to": "clicks", "text": "The click on the third result is recorded."}
+    ]},
+    {"id": "update", "title": "A product changes", "steps": [
+      {"from": "catalog", "to": "changes", "text": "A seller rewrites a description."},
+      {"from": "changes", "to": "indexer", "text": "The indexer gets the change."},
+      {"from": "indexer", "to": "embed", "text": "The text is different, so it asks for a new vector."},
+      {"from": "indexer", "to": "vector", "text": "It replaces the old entry."},
+      {"from": "indexer", "to": "keyword", "text": "It updates the text."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "How the index finds neighbors fast", "body": "A common method, HNSW, links each product to about 32 similar ones, forming a network. A search starts anywhere, moves to whichever neighbor is closest to the query, and repeats until nothing is closer. Upper layers with fewer points allow big jumps at the start. It can miss a true best match now and then, and you choose how hard it looks: more checking finds more and takes longer."},
+    {"title": "Filters are harder than they look", "body": "Search first and filter later, and a rare filter may leave you with nothing. Filter first, and the network of links has holes. Good vector databases apply the filter while walking the network, or compare every item when only a few pass. Test with your rarest filter."},
+    {"title": "Changing the model", "body": "Vectors from two models cannot be mixed. So build a second index next to the first: send all new changes to both, fill the new one from the catalog over about 6 hours, compare results on your test queries, then switch. Keep the old one for a few days in case you need to go back. You need twice the space during that time."},
+    {"title": "Is it better?", "body": "Take real queries, have people rate the results, and compute a score such as NDCG, which rewards good results near the top. Compare versions with that first. Then run an A/B test, because people may behave differently than raters. Look at part numbers, long questions, and typos separately, since an average hides a group that got worse."}
+  ],
+  "tradeoffs": [
+    {"choice": "Both kinds of search", "instead": "Vectors only", "because": "Vectors are weak on part numbers and brand names, and those shoppers are ready to buy."},
+    {"choice": "Approximate search", "instead": "Exact search", "because": "Finding about 95 of the 100 closest in milliseconds beats all 100 in a second."},
+    {"choice": "1-byte numbers in vectors", "instead": "4-byte numbers", "because": "It needs a quarter of the memory, and the reranker fixes most small errors in order."}
+  ],
+  "terms": [
+    {"term": "Embedding", "meaning": "A list of numbers that stands for the meaning of a text."},
+    {"term": "Vector index", "meaning": "A structure that quickly finds the stored vectors closest to a given one."},
+    {"term": "HNSW", "meaning": "A vector index built as a layered network of links between similar items."},
+    {"term": "Recall", "meaning": "The share of the truly best results that the search found."},
+    {"term": "Quantization", "meaning": "Storing numbers with fewer bits to save memory, with a small loss in accuracy."},
+    {"term": "Reranker", "meaning": "A slower model that reads query and result together to fix the order of a short list."},
+    {"term": "Reciprocal rank fusion", "meaning": "Merging result lists by position in each list, ignoring their scores."},
+    {"term": "NDCG", "meaning": "A score from 0 to 1 for how well results are ordered, where the top places count most."}
+  ],
+  "practice": {
+    "prompt": "Design search for a shop with 20 million products and 2,000 searches a second. 'Warm jacket' must find 'insulated parka', part numbers must match exactly, price changes must show within a minute, and you want to try new models without downtime.",
+    "hints": ["'Warm jacket' and 'insulated parka' share no words. What could you compare instead?", "Does the method that solves that also find part XJ-450?", "A price changes. Does the model need to run again?", "The new model's numbers do not match the old one's. How do you switch while people are searching?"],
+    "distractors": [
+      {"id": "x-llm", "kind": "llm", "label": "Language model that writes answers", "whyNot": "Shoppers want a list of products, not a paragraph. Writing one takes far longer than 200 ms."},
+      {"id": "x-feature", "kind": "feature-store", "label": "Feature store", "whyNot": "Useful for personal ranking later. Nothing in these requirements depends on who is searching."},
+      {"id": "x-ws", "kind": "websocket", "label": "WebSocket server", "whyNot": "A search is one question and one answer."},
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN for results", "whyNot": "Searches vary endlessly and stock keeps changing. A short cache next to the service is a better fit."}
+    ],
+    "optionalNodes": ["qcache", "rerank", "clicks"],
+    "acceptedEdges": [
+      {"from": "api", "to": "clicks", "note": "Fine if the search service records behavior."},
+      {"from": "api", "to": "catalog", "note": "Fine for reading the latest price and stock before showing results."},
+      {"from": "catalog", "to": "indexer", "note": "Fine if the indexer reads the catalog, for example during a rebuild."},
+      {"from": "rerank", "to": "clicks", "note": "Fine if clicks are used to improve ranking."}
+    ]
+  },
+  "sources": [
+    {"title": "Malkov and Yashunin: HNSW graphs for nearest neighbor search", "url": "https://arxiv.org/pdf/1603.09320"},
+    {"title": "Elasticsearch: Reciprocal rank fusion", "url": "https://www.elastic.co/guide/en/elasticsearch/reference/8.15/rrf.html"},
+    {"title": "Sentence Transformers: Retrieve and re-rank", "url": "https://sbert.net/examples/applications/retrieve_rerank/README.html"},
+    {"title": "Elastic: Improving information retrieval with hybrid retrieval", "url": "https://www.elastic.co/search-labs/blog/improving-information-retrieval-elastic-stack-hybrid"}
+  ]
+}

@@ -1,0 +1,129 @@
+{
+  "id": "llm-serving",
+  "title": "LLM serving platform",
+  "track": "ai",
+  "difficulty": "hard",
+  "summary": "Run a large language model on your own GPUs for many customers, with fast first words and as little idle hardware as possible.",
+  "requirements": {
+    "functional": ["Take a prompt and stream back the answer", "Limit each customer by tokens, not just by requests", "Offer a cheaper batch mode for work that can wait hours", "Bill for the tokens used"],
+    "nonFunctional": ["The first word appears within 1 second", "After that, about 40 tokens per second for each user, faster than people read", "Losing a GPU server never takes the service down"]
+  },
+  "estimates": [
+    {"label": "Output needed", "value": "50,000 tokens per second", "how": "100 requests per second x 500 tokens each"},
+    {"label": "Requests in progress", "value": "about 1,250", "how": "100 per second x 12.5 seconds each (500 tokens at 40 per second)"},
+    {"label": "Memory per token held", "value": "about 0.33 MB", "how": "For a 70B model: 2 (key and value) x 80 layers x 8 key-value heads x 128 numbers x 2 bytes = 327,680 bytes"},
+    {"label": "Requests that fit on one server", "value": "about 220", "how": "4 GPUs x 80 GB x 90% = 288 GB. Minus 70 GB for the model (1 byte per weight) = 218 GB / 0.33 MB = about 660,000 tokens / 3,000 per request"},
+    {"label": "GPU servers", "value": "10, plus spares", "how": "1,250 in progress / 125 per server. That stays below the 220 that fit, and gives 125 x 40 = 5,000 tokens per second each. It assumes much of each prompt is already cached. Measure before you buy."}
+  ],
+  "api": [
+    {"method": "POST", "path": "/v1/chat", "does": "Sends messages and streams tokens back"},
+    {"method": "POST", "path": "/v1/batches", "does": "Submits a file of prompts to finish within 24 hours"},
+    {"method": "GET", "path": "/v1/batches/{id}", "does": "Returns progress and results"},
+    {"method": "GET", "path": "/v1/usage", "does": "Returns tokens used per day"}
+  ],
+  "dataModel": [
+    {"name": "usage", "fields": ["customer_id", "request_id (unique)", "input_tokens", "output_tokens", "cached_tokens", "time"], "note": "The source for billing. The unique ID stops a request from being billed twice."},
+    {"name": "limits", "fields": ["customer_id (key)", "tokens per minute", "requests per minute", "tokens left"], "note": "Counters in memory that refill over time."},
+    {"name": "batch_items", "fields": ["batch_id", "item", "status", "result address"], "note": "Each prompt is tracked alone, so one failure does not spoil the batch."}
+  ],
+  "nodes": [
+    {"id": "client", "kind": "client", "label": "Customer's app", "col": 0, "row": 1, "what": "Sends prompts and shows tokens as they arrive.", "why": "Streaming makes a 12-second answer feel fast, because reading starts right away.", "fails": "If the stream breaks, it sends the request again. The answer may differ.", "alternatives": [{"name": "Wait for the full answer", "tradeoff": "Simpler, and fine for programs. People would stare at a blank screen."}]},
+    {"id": "gateway", "kind": "api-gateway", "label": "API gateway", "col": 1, "row": 1, "what": "Checks the key and limits, starts the stream, and records usage at the end.", "why": "Bad or over-limit requests must be stopped before they reach a GPU, the most expensive part.", "fails": "Run several copies. Streams through a failed copy break and must be retried.", "alternatives": [{"name": "A shared gateway for all APIs", "tradeoff": "One less thing to run, but it must handle long streams and count tokens."}]},
+    {"id": "quota", "kind": "cache", "label": "Token limits", "col": 1, "row": 0, "what": "Holds how many tokens each customer may still use this minute.", "why": "One request with a 100,000-token prompt costs far more than a hundred short ones, so counting requests is not enough.", "fails": "Allow requests with a rough local limit for a while.", "alternatives": [{"name": "Limit only requests in progress", "tradeoff": "Very simple, but says nothing about how large each one is."}]},
+    {"id": "router", "kind": "load-balancer", "label": "Smart router", "col": 2, "row": 1, "what": "Picks a GPU server by its free memory and queue, and prefers one that has already read the same beginning of the prompt.", "why": "Requests differ hugely in cost, so taking turns would overload one server while another sits idle.", "fails": "A standby takes over. As a fallback, send to the server with the fewest requests.", "alternatives": [{"name": "Round robin", "tradeoff": "No knowledge needed, but long prompts pile up on unlucky servers."}]},
+    {"id": "gpus", "kind": "model-server", "label": "Live GPU servers", "col": 3, "row": 1, "what": "Run the model on groups of GPUs. After each token, finished requests leave the batch and new ones join.", "why": "A GPU does the work for 100 requests in one step nearly as fast as for one, so batching is what makes it affordable.", "fails": "Requests on that server restart on another one. The router stops using it after a failed health check.", "alternatives": [{"name": "Hosted model API", "tradeoff": "No GPUs to run, and cheaper until you keep them busy most of the day."}]},
+    {"id": "batchq", "kind": "queue", "label": "Batch queue", "col": 2, "row": 2, "what": "Holds prompts that can wait for up to 24 hours.", "why": "It turns idle GPU time at night into useful work.", "fails": "Batches start late, which customers barely notice. Nothing is lost if the queue is durable.", "alternatives": [{"name": "Mix batch work into live servers", "tradeoff": "Uses every gap, but one mistake in priorities slows down live users."}]},
+    {"id": "batchgpu", "kind": "model-server", "label": "Batch GPU servers", "col": 3, "row": 2, "what": "Run the same model with very full batches and no hurry.", "why": "Without a target for the first word, a server can produce far more tokens per second in total.", "fails": "Prompts return to the queue and run later. Cheap machines that can be taken away at any time are fine here.", "alternatives": [{"name": "No separate servers", "tradeoff": "Fewer idle machines, but live traffic needs strict priority."}]},
+    {"id": "weights", "kind": "object-storage", "label": "Model files", "col": 4, "row": 1, "what": "Stores the trained model, about 70 GB, in versions.", "why": "Each new server needs a full copy before it can answer.", "fails": "Running servers are fine. New ones cannot start, so keep a copy on local disks too.", "alternatives": [{"name": "Build the model into the server image", "tradeoff": "One thing to deploy, but images become huge and slow to move."}]},
+    {"id": "metrics", "kind": "monitoring", "label": "Serving metrics", "col": 3, "row": 0, "what": "Tracks time to first token, tokens per second, queue length, and memory in use.", "why": "A GPU can show 100% busy while users wait, so the usual server metrics mislead.", "fails": "Scaling stops at its current size. Alert right away.", "alternatives": [{"name": "GPU usage alone", "tradeoff": "Comes built in, but does not show how long people wait."}]},
+    {"id": "scaler", "kind": "scheduler", "label": "Autoscaler", "col": 2, "row": 0, "what": "Adds servers when requests start to queue, and removes them when it is quiet.", "why": "GPUs cost money every hour, whether used or not.", "fails": "The number of servers stays as it is. Keep a few spare for that case.", "alternatives": [{"name": "Fixed number of servers", "tradeoff": "Predictable, but you pay for the peak all day."}]},
+    {"id": "usage", "kind": "sql-db", "label": "Usage records", "col": 1, "row": 2, "what": "Stores tokens per request for billing.", "why": "Customers will check their bill, so it has to be exact.", "fails": "The gateway keeps records on disk and sends them later. Requests continue.", "alternatives": [{"name": "Usage events in a stream", "tradeoff": "Better at very high volume, with another system in between."}]}
+  ],
+  "edges": [
+    {"from": "client", "to": "gateway", "label": "prompt, tokens"},
+    {"from": "gateway", "to": "quota", "label": "enough tokens?"},
+    {"from": "gateway", "to": "router", "label": "live request"},
+    {"from": "gateway", "to": "usage", "label": "tokens used"},
+    {"from": "gateway", "to": "batchq", "label": "batch prompts"},
+    {"from": "router", "to": "gpus", "label": "best server"},
+    {"from": "batchq", "to": "batchgpu", "label": "when free"},
+    {"from": "gpus", "to": "weights", "label": "load model"},
+    {"from": "batchgpu", "to": "weights", "label": "load model"},
+    {"from": "gpus", "to": "metrics", "label": "speed, memory"},
+    {"from": "scaler", "to": "metrics", "label": "how busy?"},
+    {"from": "scaler", "to": "gpus", "label": "add or remove"}
+  ],
+  "flows": [
+    {"id": "live", "title": "A live request", "steps": [
+      {"from": "client", "to": "gateway", "text": "The app sends a prompt of 2,500 tokens."},
+      {"from": "gateway", "to": "quota", "text": "The gateway sets aside the prompt's tokens plus the most the answer may use."},
+      {"from": "gateway", "to": "router", "text": "The request is allowed."},
+      {"from": "router", "to": "gpus", "text": "The router picks a server that has read this customer's instructions before and has free memory."},
+      {"from": "gpus", "to": "router", "text": "The server reads the prompt, then sends the first token after about half a second."},
+      {"from": "router", "to": "gateway", "text": "Tokens flow back one by one."},
+      {"from": "gateway", "to": "client", "text": "The user sees words appear."},
+      {"from": "gateway", "to": "quota", "text": "The answer was short, so unused tokens are given back."},
+      {"from": "gateway", "to": "usage", "text": "The real numbers are saved for billing."}
+    ]},
+    {"id": "batch", "title": "A batch job", "steps": [
+      {"from": "client", "to": "gateway", "text": "The app submits 50,000 prompts to finish by tomorrow."},
+      {"from": "gateway", "to": "batchq", "text": "They go to the batch queue."},
+      {"from": "batchgpu", "to": "weights", "text": "At night, idle machines join and load the same model."},
+      {"from": "batchq", "to": "batchgpu", "text": "Batch servers take as many prompts as fit in memory."},
+      {"from": "batchgpu", "to": "batchq", "text": "Each result is saved and marked as done. Failed prompts return to the queue."}
+    ]},
+    {"id": "scale", "title": "Traffic grows", "steps": [
+      {"from": "gpus", "to": "metrics", "text": "Requests start to wait for free memory."},
+      {"from": "scaler", "to": "metrics", "text": "The autoscaler sees the queue growing."},
+      {"from": "scaler", "to": "gpus", "text": "It starts another server."},
+      {"from": "gpus", "to": "weights", "text": "The new server loads 70 GB of model files, which takes a minute or more."},
+      {"from": "router", "to": "gpus", "text": "Once it passes a health check, the router sends it requests."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Two phases with different needs", "body": "First the model reads the whole prompt at once, called prefill. That needs raw computing power and sets the time to the first token. Then it writes one token at a time, called decode. That is limited by how fast memory can be read. A long prefill can make everyone else's tokens stutter, so servers cut it into pieces. Large systems run the two phases on separate machines."},
+    {"title": "The KV cache is the real limit", "body": "To write the next token, the model needs its notes on every earlier token. These notes are the KV cache, and here they take about 0.33 MB per token. Memory for them runs out long before computing power does. Older servers reserved space for the longest possible answer and wasted most of it. Handing out memory in small blocks as needed, like an operating system does with pages, fits several times more requests."},
+    {"title": "Continuous batching", "body": "If a batch must finish together, a 10-token answer waits for a 1,000-token one. Instead, update the batch after every token: finished requests leave, waiting ones join. The GPU stays full and short answers return quickly. Try the batching simulation to see the difference."},
+    {"title": "Reusing shared beginnings", "body": "Many requests start with the same long instructions. A server that keeps the KV cache for that part can skip reading it again. This only works if the router sends similar requests to the same server. But follow it too strictly and one server gets all the traffic of a popular customer, so weigh it against how busy each server is."}
+  ],
+  "tradeoffs": [
+    {"choice": "Continuous batching", "instead": "Fixed batches", "because": "The GPU stays full, and short answers do not wait for long ones."},
+    {"choice": "Separate batch servers", "instead": "One shared pool", "because": "Live users are safe from batch work, at the cost of some idle time."},
+    {"choice": "Limits by tokens", "instead": "Limits by requests", "because": "Cost follows tokens. A request limit lets a few huge prompts take everything."}
+  ],
+  "terms": [
+    {"term": "Token", "meaning": "The unit a language model reads and writes, about three quarters of an English word."},
+    {"term": "Inference", "meaning": "Using a trained model to get answers, as opposed to training it."},
+    {"term": "Prefill", "meaning": "The step where the model reads the whole prompt."},
+    {"term": "Decode", "meaning": "The step where the model writes the answer, one token at a time."},
+    {"term": "KV cache", "meaning": "The model's notes on earlier tokens, kept in GPU memory so it does not reread them."},
+    {"term": "Continuous batching", "meaning": "Letting requests join and leave a GPU batch after every token."},
+    {"term": "Weights", "meaning": "The numbers inside a model that training has set. A 70B model has 70 billion."},
+    {"term": "Time to first token", "meaning": "How long a user waits before the answer starts."}
+  ],
+  "practice": {
+    "prompt": "Design a platform that serves a 70-billion-weight language model on your own GPUs at 100 requests a second. The first word must appear within 1 second. You also sell a cheaper mode for jobs that can wait until tomorrow.",
+    "hints": ["Two requests arrive: one with 50 tokens, one with 50,000. Should they count the same?", "A GPU can serve 100 people at once almost as fast as one. What does that need?", "A new server needs minutes to load the model. When should you start it?", "What is the cheapest time to run work that nobody is waiting for?"],
+    "distractors": [
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN for answers", "whyNot": "Each answer is new and private. Nothing can be served from the edge."},
+      {"id": "x-vector", "kind": "vector-db", "label": "Vector database", "whyNot": "It finds documents by meaning. This platform only runs the model, and customers bring their own text."},
+      {"id": "x-train", "kind": "worker", "label": "Training cluster", "whyNot": "The model is already trained. Serving it is a different workload."},
+      {"id": "x-ws", "kind": "websocket", "label": "WebSocket servers", "whyNot": "Tokens flow one way for a single request. A streamed HTTP response is enough."}
+    ],
+    "optionalNodes": ["scaler", "usage"],
+    "acceptedEdges": [
+      {"from": "router", "to": "metrics", "note": "Fine. The router needs to know how busy each server is."},
+      {"from": "batchgpu", "to": "metrics", "note": "Fine. Batch servers should be monitored too."},
+      {"from": "scaler", "to": "batchgpu", "note": "Fine if batch servers scale with the queue."},
+      {"from": "batchq", "to": "gpus", "note": "Fine if live servers take batch work when idle."},
+      {"from": "router", "to": "batchq", "note": "Fine if the router handles both modes."},
+      {"from": "quota", "to": "usage", "note": "Fine if limits are loaded from past usage."}
+    ]
+  },
+  "sources": [
+    {"title": "Kwon et al.: Memory management for LLM serving with PagedAttention (vLLM)", "url": "https://arxiv.org/abs/2309.06180"},
+    {"title": "Yu et al.: Orca, a distributed serving system for generative models", "url": "https://www.usenix.org/conference/osdi22/presentation/yu"},
+    {"title": "vLLM docs: Automatic prefix caching", "url": "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/"},
+    {"title": "vLLM docs: Metrics", "url": "https://docs.vllm.ai/en/stable/design/metrics/"}
+  ]
+}

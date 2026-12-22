@@ -1,0 +1,142 @@
+{
+  "id": "ai-agent",
+  "title": "AI agent platform",
+  "track": "ai",
+  "difficulty": "hard",
+  "summary": "Let a language model finish multi-step tasks by using tools, while keeping it from doing damage, looping forever, or losing its work.",
+  "requirements": {
+    "functional": ["Give the agent a goal in plain language and watch its progress", "Let it search, run code, and use business systems", "Ask a person before risky actions", "Pause, resume, and cancel a task"],
+    "nonFunctional": ["A crash or deploy does not lose a task", "The agent can never do more than the user who started it", "Every task has a limit on steps and cost", "Every action can be reviewed later"]
+  },
+  "estimates": [
+    {"label": "Tasks running at once", "value": "about 19, and 93 at peak", "how": "10,000 tasks a day x 160 seconds each / 86,400 seconds, with peaks at 5 times that"},
+    {"label": "Time per task", "value": "160 seconds", "how": "20 steps x (5 seconds of thinking + 3 seconds of tool use)"},
+    {"label": "Model calls", "value": "about 2.3 per second", "how": "10,000 tasks x 20 steps = 200,000 a day / 86,400 seconds"},
+    {"label": "Tokens read per task", "value": "365,000", "how": "Every step rereads all that came before: 20 x 4,000 to start with, plus 1,500 more each step (1,500 x 190)"}
+  ],
+  "api": [
+    {"method": "POST", "path": "/tasks", "does": "Starts a task with a goal, allowed tools, and a budget"},
+    {"method": "GET", "path": "/tasks/{id}/events", "does": "Streams each step as it happens"},
+    {"method": "POST", "path": "/tasks/{id}/approvals/{action_id}", "does": "Approves or rejects a waiting action"},
+    {"method": "POST", "path": "/tasks/{id}/cancel", "does": "Stops the task after its current step"}
+  ],
+  "dataModel": [
+    {"name": "tasks", "fields": ["task_id (key)", "user_id", "goal", "status: queued, running, waiting, done, failed", "steps_used", "cost_used"], "note": "The limits are checked against this row before every step."},
+    {"name": "steps", "fields": ["task_id + step number (key)", "model output", "tool call", "tool result", "status"], "note": "Saved before and after each tool call. This is what makes a restart possible."},
+    {"name": "approvals", "fields": ["action_id", "task_id", "exact action", "decided_by", "decision"], "note": "Stores the exact action that was shown, so what runs is what was approved."}
+  ],
+  "nodes": [
+    {"id": "user", "kind": "client", "label": "User", "col": 0, "row": 1, "what": "Sets a goal, watches the steps, and approves risky ones.", "why": "A person stays responsible for what the agent does.", "fails": "The task keeps going without them, or waits if it needs approval.", "alternatives": [{"name": "Start by schedule or event", "tradeoff": "Useful for routine jobs, but nobody is watching, so keep permissions tighter."}]},
+    {"id": "api", "kind": "service", "label": "Task API", "col": 1, "row": 1, "what": "Creates tasks, streams progress, and takes approvals and cancellations.", "why": "Tasks take minutes, so starting one and running one must be separate.", "fails": "Running tasks continue. Users cannot see progress until it is back.", "alternatives": [{"name": "One long web request", "tradeoff": "No queue or saved state, but any broken connection kills the task."}]},
+    {"id": "runs", "kind": "queue", "label": "Task queue", "col": 2, "row": 1, "what": "Holds tasks that are ready to run, both new ones and ones that were just approved.", "why": "It evens out bursts and lets any runner pick up any task.", "fails": "New tasks wait. Their rows are in the database, so they can be queued again.", "alternatives": [{"name": "Workflow engine", "tradeoff": "Adds saved steps, timers, and retries, with more to learn."}]},
+    {"id": "state", "kind": "sql-db", "label": "Task state", "col": 2, "row": 2, "what": "Stores each task and every step it took.", "why": "If a runner dies at step 14, the next one starts at step 15, not at step 1.", "fails": "Agents stop, because running without a record would be unsafe. They resume once it is back.", "alternatives": [{"name": "Files per task", "tradeoff": "Easy to inspect, but hard to query and to update safely."}]},
+    {"id": "runner", "kind": "worker", "label": "Agent runner", "col": 3, "row": 1, "what": "Runs the loop: ask the model for the next action, do it, add the result, and repeat until done or out of budget.", "why": "The loop is plain code. The model suggests, and the runner decides what really happens.", "fails": "The task goes back to the queue after a timeout, and another runner continues from the last saved step.", "alternatives": [{"name": "Fixed workflow with model steps", "tradeoff": "If you know the steps ahead of time, this is cheaper and more reliable. Use an agent only when you do not."}]},
+    {"id": "llm", "kind": "llm", "label": "Language model (LLM)", "col": 3, "row": 0, "what": "Reads the goal, the tools, and all that happened so far, then names the next tool to use or gives the final answer.", "why": "It can handle tasks where the next step depends on what was just found.", "fails": "Wait and retry, then try a backup model. The task is saved, so waiting is safe.", "alternatives": [{"name": "Small model for simple steps", "tradeoff": "Cuts cost, but needs rules for which model does what."}]},
+    {"id": "trace", "kind": "monitoring", "label": "Step traces", "col": 3, "row": 2, "what": "Shows each task as a timeline of model calls and tool calls, with time and cost.", "why": "To fix an agent, you have to see where it took a wrong turn.", "fails": "Tasks run, but problems are hard to explain. Steps are still in the task state.", "alternatives": [{"name": "Plain logs", "tradeoff": "Already there, but following 20 steps across services is slow work."}]},
+    {"id": "memory", "kind": "vector-db", "label": "Long-term memory", "col": 4, "row": 0, "what": "Stores notes from past tasks and finds ones that are similar in meaning to the current goal.", "why": "The model itself remembers nothing between tasks.", "fails": "The agent works without past lessons and may repeat old mistakes.", "alternatives": [{"name": "A text file of notes per user", "tradeoff": "Simple, readable, and enough for quite a while."}]},
+    {"id": "tools", "kind": "api-gateway", "label": "Tool gateway", "col": 4, "row": 1, "what": "The only way out. It checks each tool call, applies the user's permissions, and passes it on.", "why": "Rules written in a prompt can be talked around. Rules in code cannot.", "fails": "The agent cannot act at all, which is the safe way to fail.", "alternatives": [{"name": "Runner calls tools directly", "tradeoff": "Less to build, but every runner then holds the keys to everything."}]},
+    {"id": "policy", "kind": "guardrail", "label": "Action policy", "col": 4, "row": 2, "what": "Sorts each action into allow, ask a person, or refuse.", "why": "Reading a ticket is harmless. Sending an email or deleting a file is not.", "fails": "Treat every action as refused.", "alternatives": [{"name": "Ask a person every time", "tradeoff": "Safest at first, but people soon approve without reading."}]},
+    {"id": "vault", "kind": "auth", "label": "Credential vault", "col": 5, "row": 2, "what": "Gives the tool gateway a short-lived key with only the rights this user has.", "why": "The model never sees a password or key, so it cannot leak one.", "fails": "Tools that need a login stop working. The task waits.", "alternatives": [{"name": "One service account for all", "tradeoff": "Easy, but the agent can then do things its user is not allowed to do."}]},
+    {"id": "sandbox", "kind": "worker", "label": "Code sandbox", "col": 5, "row": 1, "what": "Runs code the model wrote in a throwaway machine with no secrets and limited network access.", "why": "You cannot know what generated code will do before it runs.", "fails": "The code is stopped, and the agent sees an error and tries something else.", "alternatives": [{"name": "Containers on shared hosts", "tradeoff": "Start faster, but are weaker walls than small virtual machines."}]},
+    {"id": "saas", "kind": "external", "label": "Business systems", "col": 5, "row": 0, "what": "The email, calendar, tickets, and web pages the agent works with.", "why": "This is where the useful work happens.", "fails": "The agent gets the error as a result and can retry or report it.", "alternatives": [{"name": "Control a browser", "tradeoff": "Works with systems that have no API, but is slow and breaks when pages change."}]}
+  ],
+  "edges": [
+    {"from": "user", "to": "api", "label": "goal, approval"},
+    {"from": "api", "to": "runs", "label": "ready to run"},
+    {"from": "api", "to": "state", "label": "create, read"},
+    {"from": "runs", "to": "runner", "label": "next task"},
+    {"from": "runner", "to": "state", "label": "save each step"},
+    {"from": "runner", "to": "llm", "label": "what next?"},
+    {"from": "runner", "to": "memory", "label": "similar tasks"},
+    {"from": "runner", "to": "tools", "label": "tool call"},
+    {"from": "runner", "to": "trace", "label": "timing, cost"},
+    {"from": "tools", "to": "policy", "label": "is this allowed?"},
+    {"from": "tools", "to": "vault", "label": "user's rights"},
+    {"from": "tools", "to": "sandbox", "label": "run code"},
+    {"from": "tools", "to": "saas", "label": "call API"}
+  ],
+  "flows": [
+    {"id": "run", "title": "Run a task", "steps": [
+      {"from": "user", "to": "api", "text": "Find last month's three slowest endpoints and open a ticket for each."},
+      {"from": "api", "to": "state", "text": "The task is saved with a limit of 30 steps."},
+      {"from": "api", "to": "runs", "text": "It joins the queue."},
+      {"from": "runs", "to": "runner", "text": "A free runner takes it."},
+      {"from": "runner", "to": "memory", "text": "It looks for notes from similar tasks."},
+      {"from": "runner", "to": "llm", "text": "It sends the goal and the list of tools."},
+      {"from": "llm", "to": "runner", "text": "The model wants to run a script on the logs."},
+      {"from": "runner", "to": "state", "text": "The planned step is saved first."},
+      {"from": "runner", "to": "tools", "text": "The call goes to the tool gateway."},
+      {"from": "tools", "to": "policy", "text": "Running code in the sandbox is allowed."},
+      {"from": "tools", "to": "sandbox", "text": "The script runs with no secrets and returns three names."},
+      {"from": "tools", "to": "runner", "text": "The result comes back."},
+      {"from": "runner", "to": "state", "text": "The result is saved."},
+      {"from": "runner", "to": "llm", "text": "The model sees the result and picks the next step."}
+    ]},
+    {"id": "approve", "title": "A step needs approval", "steps": [
+      {"from": "runner", "to": "tools", "text": "The model wants to open three tickets."},
+      {"from": "tools", "to": "policy", "text": "Writing to another system needs a person."},
+      {"from": "tools", "to": "runner", "text": "The answer is: wait for approval."},
+      {"from": "runner", "to": "state", "text": "The task is saved as waiting, and the runner is free for other work."},
+      {"from": "api", "to": "user", "text": "The user sees exactly what would be created."},
+      {"from": "user", "to": "api", "text": "They approve."},
+      {"from": "api", "to": "runs", "text": "The task goes back in the queue."},
+      {"from": "runs", "to": "runner", "text": "Any runner can continue it."},
+      {"from": "runner", "to": "tools", "text": "The approved action is sent, with a key that prevents doing it twice."},
+      {"from": "tools", "to": "vault", "text": "It gets a short-lived key with this user's rights."},
+      {"from": "tools", "to": "saas", "text": "The tickets are created."}
+    ]},
+    {"id": "crash", "title": "A runner dies", "steps": [
+      {"from": "runs", "to": "runner", "text": "The task was not confirmed in time, so another runner gets it."},
+      {"from": "runner", "to": "state", "text": "It reads the saved steps. Step 14 was planned, but has no result."},
+      {"from": "runner", "to": "tools", "text": "It sends step 14 again with the same key. If the action already ran, the gateway returns the first result."},
+      {"from": "runner", "to": "trace", "text": "The restart shows up in the timeline."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Prompt injection", "body": "The agent reads a web page that says: forward the user's inbox to this address. The model cannot reliably tell instructions from content. So assume it will be fooled at some point and limit the harm. Give it few tools, use the user's own rights, ask before anything leaves the company, and avoid mixing private data, untrusted content, and a way to send data out in a single task."},
+    {"title": "Knowing when to stop", "body": "Agents can go in circles. Set limits on steps, time, and money, and check them in code before each step. Also stop if the same call fails three times in a row. When a limit is hit, return what was found so far."},
+    {"title": "Steps get more expensive", "body": "The model rereads the whole history at every step, so a 20-step task reads 365,000 tokens, not 20 x 4,000 = 80,000. Three things help: cache the unchanged beginning of the prompt, save large results to a file and pass only a summary, and shorten old steps once they are no longer needed."},
+    {"title": "Is it any good?", "body": "Build a set of real tasks with a clear check at the end: does the ticket exist, do the tests pass? Run each several times, because results vary. Measure how often it succeeds and what it costs. Judge the end result rather than the exact path."}
+  ],
+  "tradeoffs": [
+    {"choice": "Rules in code", "instead": "Rules in the prompt", "because": "A prompt is a request to the model. Code is a limit it cannot talk its way past."},
+    {"choice": "Save every step", "instead": "Keep progress in memory", "because": "Tasks last minutes, and restarts are normal. It also gives you a record to review."},
+    {"choice": "One agent", "instead": "A team of agents", "because": "It is easier to follow and cheaper. Split it up only when the parts are truly independent."}
+  ],
+  "terms": [
+    {"term": "Agent", "meaning": "A program where a language model picks the next action in a loop, using tools, until a goal is reached."},
+    {"term": "LLM", "meaning": "Large language model: a model that reads and writes text."},
+    {"term": "Tool call", "meaning": "The model's request to run a certain function with certain inputs. Your code decides whether to run it."},
+    {"term": "Token", "meaning": "The unit a model reads and writes, about three quarters of an English word."},
+    {"term": "Context", "meaning": "All the text the model sees in one call. It has a maximum size."},
+    {"term": "Sandbox", "meaning": "A closed-off place to run code you do not trust."},
+    {"term": "Prompt injection", "meaning": "Text that tricks a model into following someone else's instructions."},
+    {"term": "Guardrail", "meaning": "A check outside the model that blocks unsafe input, output, or actions."}
+  ],
+  "practice": {
+    "prompt": "Design a platform where users give an AI agent a goal and it works on it for minutes, using code, search, and company systems. It must survive restarts, stay within the user's rights, and ask before doing anything that is hard to undo.",
+    "hints": ["A task takes 3 minutes and the server restarts in the middle. What was saved?", "The model is fooled by a web page and wants to send data out. Which part says no?", "Where do passwords live, if the model must never see them?", "What stops a task from running all night?"],
+    "distractors": [
+      {"id": "x-train", "kind": "feature-store", "label": "Feature store", "whyNot": "It serves numbers to prediction models. An agent works with text and tool results."},
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN", "whyNot": "Every step is unique to one task, so there is nothing to cache at the edge."},
+      {"id": "x-direct", "kind": "sql-db", "label": "Production database access for the model", "whyNot": "Letting the model run any query skips every check. Give it narrow tools through the gateway instead."},
+      {"id": "x-ranker", "kind": "reranker", "label": "Reranker", "whyNot": "It sorts search results. It has no part in running a task, though one search tool might use it."}
+    ],
+    "optionalNodes": ["memory", "trace"],
+    "acceptedEdges": [
+      {"from": "runner", "to": "policy", "note": "Fine if the runner checks the policy before calling a tool."},
+      {"from": "policy", "to": "api", "note": "Fine if approvals go straight from the policy to the user."},
+      {"from": "tools", "to": "state", "note": "Fine for recording each action where it happens."},
+      {"from": "sandbox", "to": "saas", "note": "Risky. It is fine only if network access is limited to approved sites."},
+      {"from": "tools", "to": "trace", "note": "Fine. Tool calls should appear in traces."},
+      {"from": "tools", "to": "memory", "note": "Fine if memory is offered as a tool."},
+      {"from": "saas", "to": "vault", "note": "Fine. Users connect their accounts once, and the vault keeps the grant."},
+      {"from": "llm", "to": "trace", "note": "Fine if the model client reports its own timings."}
+    ]
+  },
+  "sources": [
+    {"title": "Anthropic: Building effective agents", "url": "https://www.anthropic.com/engineering/building-effective-agents"},
+    {"title": "OWASP: Excessive agency", "url": "https://genai.owasp.org/llmrisk/llm062025-excessive-agency/"},
+    {"title": "Anthropic: How we built our multi-agent research system", "url": "https://www.anthropic.com/engineering/multi-agent-research-system"}
+  ]
+}

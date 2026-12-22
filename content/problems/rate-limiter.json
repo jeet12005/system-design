@@ -1,0 +1,114 @@
+{
+  "id": "rate-limiter",
+  "title": "API rate limiter",
+  "track": "software",
+  "difficulty": "easy",
+  "summary": "Stop one client from using up a shared API, without slowing everyone else down or becoming a new point of failure.",
+  "requirements": {
+    "functional": ["Limit each API key to a set number of requests per second, with short bursts allowed", "Tell a blocked client when it can try again", "Let operators change limits without a deploy"],
+    "nonFunctional": ["Adds no more than a few milliseconds per request", "Limits hold across every gateway server, not per server", "If the limiter breaks, the API keeps working"]
+  },
+  "estimates": [
+    {"label": "Checks", "value": "100,000 per second at peak", "how": "Every API request needs one check, and the API peaks at 100,000 requests per second"},
+    {"label": "Counter memory", "value": "about 100 MB", "how": "1M active keys x 100 bytes for the key, token count, and timestamp"},
+    {"label": "Counter shards", "value": "4, plus replicas", "how": "100,000 checks / 25,000 per shard, which leaves plenty of room on each"},
+    {"label": "Most requests in a minute", "value": "700 for one key", "how": "A bucket of 100 tokens + refill of 10 per second x 60 seconds"}
+  ],
+  "api": [
+    {"method": "ANY", "path": "/v1/*", "does": "Passes through if allowed, or returns 429 with a Retry-After header"},
+    {"method": "PUT", "path": "/admin/rules/{plan}", "does": "Changes the bucket size and refill rate for a plan"},
+    {"method": "GET", "path": "/admin/rules", "does": "Lists the current limits"}
+  ],
+  "dataModel": [
+    {"name": "bucket", "fields": ["api_key + route group (key)", "tokens", "last_refill_at"], "note": "Lives only in memory and expires when idle. Losing it just gives the client a full bucket."},
+    {"name": "rules", "fields": ["plan (primary key)", "route_group", "bucket_size", "refill_per_second", "enforced"], "note": "Small table that changes rarely. If enforced is false, the rule only logs."}
+  ],
+  "nodes": [
+    {"id": "client", "kind": "client", "label": "API client", "col": 0, "row": 1, "what": "Calls the API with a key that says who it is.", "why": "The limit is counted against its key.", "fails": "A buggy client that retries in a tight loop is the most common reason limits get hit. It should wait for the time given in Retry-After.", "alternatives": [{"name": "Limit by IP address", "tradeoff": "Works without a login, but people behind one office network share a limit, and attackers can use many IPs."}]},
+    {"id": "gateway", "kind": "api-gateway", "label": "API gateway", "col": 1, "row": 1, "what": "Receives every request, identifies the key, and asks the limiter before passing the request on.", "why": "Rejecting early means a blocked request costs almost nothing. Backend servers never see it.", "fails": "Run several copies behind DNS or a load balancer. One failing copy only drops its in-flight requests.", "alternatives": [{"name": "Check inside each service", "tradeoff": "Services can limit by their own cost, but every team must add the check and keep it correct."}, {"name": "Limit at the CDN edge", "tradeoff": "Stops floods far from your servers, but the edge knows less about users and plans."}]},
+    {"id": "limiter", "kind": "rate-limiter", "label": "Rate limiter", "col": 2, "row": 1, "what": "Runs the token bucket check. Each request takes one token, and tokens refill at a steady rate up to a maximum.", "why": "Keeping the algorithm in one place means the rules are the same for every route.", "fails": "It fails open: on an error or a timeout of a few milliseconds, the gateway lets the request through. The API is unprotected for a while, but users see nothing.", "alternatives": [{"name": "Sliding window counter", "tradeoff": "Smoother at window edges and still only two numbers per key, but it is an approximation."}, {"name": "Fixed window counter", "tradeoff": "The simplest, but a client can send double the limit by straddling the moment the window resets."}]},
+    {"id": "counters", "kind": "cache", "label": "Counter store", "col": 3, "row": 1, "what": "Holds every bucket in memory, such as in Redis, split across shards by API key.", "why": "All gateways must see the same count. Memory is fast enough to check on every request.", "fails": "A replica takes over the shard. A few recent updates may be lost, so some clients briefly get extra requests.", "alternatives": [{"name": "Counters in each gateway's memory", "tradeoff": "No network call, but each of 10 gateways allows the full limit unless you split it between them."}, {"name": "SQL database", "tradeoff": "Durable, but 100,000 small writes a second for data you can afford to lose is wasteful."}]},
+    {"id": "api", "kind": "service", "label": "Backend API", "col": 2, "row": 2, "what": "Does the real work once a request is allowed.", "why": "It is the thing being protected.", "fails": "The limiter keeps one client from causing this, but it does not help if total traffic is too high. That needs load shedding.", "alternatives": [{"name": "Per-service queues", "tradeoff": "Smooth out bursts, but callers wait instead of getting a quick answer."}]},
+    {"id": "operator", "kind": "client", "label": "Operator", "col": 0, "row": 0, "what": "Raises a customer's limit or tightens one during an incident.", "why": "Limits change more often than code does.", "fails": "If the console is down, the last rules stay in force.", "alternatives": [{"name": "Config file in Git", "tradeoff": "Reviewed and versioned, but slower to change during an incident."}]},
+    {"id": "rules", "kind": "service", "label": "Rules service", "col": 1, "row": 0, "what": "Validates rule changes, saves them, and sends the current set to each limiter every few seconds.", "why": "Limiters keep rules in memory, so a check never waits for a database.", "fails": "Limiters keep using the last copy they received. Changes wait until it is back.", "alternatives": [{"name": "Limiters read the database directly", "tradeoff": "One less service, but every limiter polls the database."}]},
+    {"id": "rulesdb", "kind": "sql-db", "label": "Rules database", "col": 2, "row": 0, "what": "Stores limits per plan and any per-customer overrides.", "why": "Rules need history and validation, and there are only a few thousand.", "fails": "Nobody can edit rules, but enforcement carries on from memory.", "alternatives": [{"name": "Key-value config store such as etcd", "tradeoff": "Pushes changes instantly, but is one more system to run."}]},
+    {"id": "decisions", "kind": "stream", "label": "Decision log", "col": 3, "row": 2, "what": "Receives a record of blocked and near-limit requests, sent in the background.", "why": "You need to see who is being blocked and why, without slowing the check.", "fails": "Dashboards go stale. Limiting is unaffected.", "alternatives": [{"name": "Counters only", "tradeoff": "Cheaper, but you cannot answer a customer who asks why a request was blocked."}]},
+    {"id": "metrics", "kind": "monitoring", "label": "Dashboards and alerts", "col": 4, "row": 2, "what": "Shows block rates per rule and alerts on sudden jumps.", "why": "A bad rule looks just like an attack until you check who is blocked.", "fails": "You lose sight of what the limiter is doing, so avoid changing rules until it returns.", "alternatives": [{"name": "Log search", "tradeoff": "Good for single cases, slow for spotting trends."}]}
+  ],
+  "edges": [
+    {"from": "client", "to": "gateway", "label": "HTTPS"},
+    {"from": "gateway", "to": "limiter", "label": "allow?"},
+    {"from": "limiter", "to": "counters", "label": "take token"},
+    {"from": "gateway", "to": "api", "label": "allowed requests"},
+    {"from": "operator", "to": "rules", "label": "edit limits"},
+    {"from": "rules", "to": "rulesdb", "label": "save"},
+    {"from": "rules", "to": "limiter", "label": "current rules"},
+    {"from": "limiter", "to": "decisions", "label": "blocked requests"},
+    {"from": "decisions", "to": "metrics", "label": "counts"}
+  ],
+  "flows": [
+    {"id": "allow", "title": "A request is allowed", "steps": [
+      {"from": "client", "to": "gateway", "text": "The client calls the API with its key."},
+      {"from": "gateway", "to": "limiter", "text": "The gateway asks if this key may proceed."},
+      {"from": "limiter", "to": "counters", "text": "One atomic script refills the bucket for the time that has passed, then takes a token."},
+      {"from": "counters", "to": "limiter", "text": "There were 42 tokens, and now there are 41."},
+      {"from": "limiter", "to": "gateway", "text": "The answer is yes."},
+      {"from": "gateway", "to": "api", "text": "The request goes to the backend."},
+      {"from": "api", "to": "gateway", "text": "The backend responds."},
+      {"from": "gateway", "to": "client", "text": "The client gets its response, plus headers showing how much of its limit is left."}
+    ]},
+    {"id": "block", "title": "A request is blocked", "steps": [
+      {"from": "client", "to": "gateway", "text": "A script has just spent its whole bucket and sends another request."},
+      {"from": "gateway", "to": "limiter", "text": "The gateway asks for permission as usual."},
+      {"from": "limiter", "to": "counters", "text": "The bucket is empty."},
+      {"from": "limiter", "to": "gateway", "text": "The answer is no, with the time until the next token."},
+      {"from": "gateway", "to": "client", "text": "The client gets a 429 and a Retry-After header. The backend never sees the request."},
+      {"from": "limiter", "to": "decisions", "text": "The block is logged in the background."},
+      {"from": "decisions", "to": "metrics", "text": "The dashboard counts it against that rule."}
+    ]},
+    {"id": "change", "title": "Change a limit safely", "steps": [
+      {"from": "operator", "to": "rules", "text": "The operator adds a tighter limit in log-only mode."},
+      {"from": "rules", "to": "rulesdb", "text": "The rule is checked and saved."},
+      {"from": "rules", "to": "limiter", "text": "Every limiter gets the new set within a few seconds."},
+      {"from": "limiter", "to": "decisions", "text": "It logs requests it would have blocked, but lets them through."},
+      {"from": "decisions", "to": "metrics", "text": "The operator checks who would be affected before enforcing it."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Why the check must be atomic", "body": "Suppose two gateways both read 1 token left, both allow a request, and both write 0. The client got two requests for one token. Reading and writing in separate steps always has this race. Run the refill and the take as one script inside the counter store so nothing can happen in between."},
+    {"title": "Token bucket or window?", "body": "A token bucket has two settings: how big a burst may be, and the long-run rate. That matches how real clients behave, since page loads come in bursts. Windows are easier to explain (100 per minute), and a sliding window avoids the double burst at the reset. Pick by which promise you want to make to clients."},
+    {"title": "Fail open or fail closed?", "body": "Failing open keeps the product up when the counter store is down, so it suits general API limits. Failing closed is right when a miss is dangerous, such as password guesses on a login page. Decide this per rule."},
+    {"title": "One very busy key", "body": "All requests for a key go to one shard. If a single key sends 50,000 requests a second, that shard suffers. Once a key is over its limit, each gateway can remember that locally until the retry time and reject it without asking the store."}
+  ],
+  "tradeoffs": [
+    {"choice": "Token bucket", "instead": "Fixed window counter", "because": "It allows natural bursts and has no double-rate gap at the window edge."},
+    {"choice": "Shared counter store", "instead": "Counters in each gateway", "because": "The limit stays correct as gateways are added, at the cost of about a millisecond per request."},
+    {"choice": "Fail open", "instead": "Fail closed", "because": "A broken limiter should not cause an outage bigger than the one it prevents."}
+  ],
+  "terms": [
+    {"term": "Token bucket", "meaning": "A counter that refills at a steady rate up to a maximum. Each request spends one token."},
+    {"term": "429", "meaning": "The HTTP status for too many requests."},
+    {"term": "Fail open", "meaning": "When the check breaks, let requests through."},
+    {"term": "Atomic", "meaning": "Happens as one step that nothing else can interrupt."}
+  ],
+  "practice": {
+    "prompt": "Design a limiter for a public API that peaks at 100,000 requests a second across many gateway servers. Limits apply per API key, bursts are fine, operators can change limits live, and a limiter outage must not take the API down.",
+    "hints": ["Ten gateways each count on their own. What limit does a client really get?", "Which data must be read on every request, and which changes once a week?", "Before you enforce a new limit, how would you find out who it hurts?"],
+    "distractors": [
+      {"id": "x-queue", "kind": "queue", "label": "Request queue", "whyNot": "Queueing hides the limit and makes callers wait. An API client needs a fast yes or no."},
+      {"id": "x-sql", "kind": "sql-db", "label": "Request history database", "whyNot": "Writing a row per request and counting them is far too slow at 100,000 a second. A bucket needs two numbers."},
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN cache", "whyNot": "It speeds up repeated public content. It does not count requests per API key."}
+    ],
+    "optionalNodes": ["decisions", "metrics"],
+    "acceptedEdges": [
+      {"from": "gateway", "to": "counters", "note": "Fine if the limiter is a library inside the gateway."},
+      {"from": "rulesdb", "to": "limiter", "note": "Fine if limiters poll for rules themselves."},
+      {"from": "limiter", "to": "api", "note": "Fine if the limiter sits in line and forwards allowed requests."},
+      {"from": "limiter", "to": "metrics", "note": "Fine if limiters send counts straight to the metrics system."}
+    ]
+  },
+  "sources": [
+    {"title": "Stripe: Scaling your API with rate limiters", "url": "https://stripe.com/blog/rate-limiters"},
+    {"title": "Cloudflare: Counting things, a lot of different things", "url": "https://blog.cloudflare.com/counting-things-a-lot-of-different-things/"}
+  ]
+}

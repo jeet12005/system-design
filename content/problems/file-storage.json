@@ -1,0 +1,121 @@
+{
+  "id": "file-storage",
+  "title": "File storage and sync",
+  "track": "software",
+  "difficulty": "hard",
+  "summary": "Keep a folder the same on all of a user's devices, sending only the parts of files that changed.",
+  "requirements": {
+    "functional": ["Files saved on one device appear on the others", "Share folders with other people", "Keep old versions for 30 days", "Work offline and sync later"],
+    "nonFunctional": ["A small edit to a big file sends only the changed part", "Files are never lost or mixed up", "Other devices start updating within a few seconds"]
+  },
+  "estimates": [
+    {"label": "Stored data", "value": "about 200 PB", "how": "10M users x 20 GB each, before copies and savings from duplicates"},
+    {"label": "File changes", "value": "about 1,160 per second", "how": "100M changes a day / 86,400 seconds"},
+    {"label": "Upload traffic", "value": "about 580 MB per second", "how": "100M changes x 500 KB of new data = 50 TB a day / 86,400"},
+    {"label": "File records", "value": "about 25 TB", "how": "10M users x 5,000 files x 500 bytes"},
+    {"label": "Notification servers", "value": "about 100", "how": "10M devices online / 100,000 connections each"}
+  ],
+  "api": [
+    {"method": "POST", "path": "/files/commit", "does": "Says a file now consists of these blocks. Returns the blocks still missing, or success."},
+    {"method": "PUT", "path": "/blocks/{hash}", "does": "Uploads one block of up to 4 MB"},
+    {"method": "GET", "path": "/changes?folder={id}&after={n}", "does": "Returns changes in a folder since a position"},
+    {"method": "GET", "path": "/blocks/{hash}", "does": "Downloads one block"}
+  ],
+  "dataModel": [
+    {"name": "file_versions", "fields": ["folder_id", "change_number (goes up by 1 per folder)", "path", "list of block hashes", "deleted"], "note": "Rows are only added. A device catches up by asking for everything after the last number it saw."},
+    {"name": "blocks", "fields": ["hash (key)", "size", "storage location"], "note": "The name of a block is the SHA-256 of its content, so a block never changes."},
+    {"name": "folder_members", "fields": ["folder_id", "user_id", "role"], "note": "A shared folder is the same folder for everyone in it."}
+  ],
+  "nodes": [
+    {"id": "laptop", "kind": "client", "label": "Laptop", "col": 0, "row": 2, "what": "Watches the folder, cuts changed files into 4 MB blocks, and hashes each one.", "why": "Only the device can see which parts changed without uploading everything.", "fails": "It keeps a list of unsent changes and continues when it is back online.", "alternatives": [{"name": "Upload whole files", "tradeoff": "Much simpler, and fine for small files. A one-line edit to a 1 GB file sends 1 GB."}]},
+    {"id": "phone", "kind": "client", "label": "Phone", "col": 5, "row": 2, "what": "Learns about changes, then downloads only the blocks it does not have.", "why": "It stands for every other device that has the folder.", "fails": "It remembers the last change number per folder, so it can catch up after a week offline.", "alternatives": [{"name": "Download when opened", "tradeoff": "Saves space on the phone, but files need a connection."}]},
+    {"id": "blocks", "kind": "service", "label": "Block service", "col": 2, "row": 1, "what": "Checks and stores blocks, and serves them back. It knows nothing about files or folders.", "why": "Moving bytes needs bandwidth, while file records need a database. They scale separately.", "fails": "Uploads and downloads pause and continue block by block. File lists still work.", "alternatives": [{"name": "Devices talk to storage directly", "tradeoff": "Less traffic for you, but checks of hashes and permissions get harder."}]},
+    {"id": "index", "kind": "nosql-db", "label": "Block index", "col": 1, "row": 0, "what": "Maps each block hash to where its bytes are stored.", "why": "Every upload asks if a block exists, always by one key.", "fails": "Blocks cannot be found, so downloads stop. Keep several replicas.", "alternatives": [{"name": "Use the hash as the file name in storage", "tradeoff": "No index needed, but you cannot pack small blocks together or track who uses them."}]},
+    {"id": "store", "kind": "object-storage", "label": "Block storage", "col": 2, "row": 0, "what": "Holds the encrypted bytes, copied across machines and buildings.", "why": "It is the cheapest safe place for hundreds of petabytes.", "fails": "Copies in another building take over. This part has to be the hardest to break.", "alternatives": [{"name": "Your own storage system", "tradeoff": "Dropbox built one. It only pays off at very large scale."}]},
+    {"id": "meta", "kind": "service", "label": "File service", "col": 2, "row": 2, "what": "Decides what a folder contains. It checks permissions, numbers each change, and saves it.", "why": "One place must decide the order of changes when two devices save at once.", "fails": "Files on devices still open and can be edited. Changes sync later.", "alternatives": [{"name": "Devices sync directly with each other", "tradeoff": "No server, but both must be online at the same time."}]},
+    {"id": "access", "kind": "auth", "label": "Access service", "col": 1, "row": 3, "what": "Answers whether a user may read or write a folder.", "why": "Sharing makes this more than a simple owner check.", "fails": "Deny access until it is back. A delay is better than a leak.", "alternatives": [{"name": "Check in the file service", "tradeoff": "One less call, but other features must then copy the rules."}]},
+    {"id": "db", "kind": "sql-db", "label": "File records", "col": 2, "row": 3, "what": "Stores every version of every file as a list of block hashes.", "why": "Numbering changes in a folder needs a transaction. Data is split by folder.", "fails": "A synchronous replica takes over. Losing this is as bad as losing the files, since blocks alone are meaningless.", "alternatives": [{"name": "Key-value store with transactions", "tradeoff": "Scales with less effort, but queries for search and admin tools are harder."}]},
+    {"id": "changes", "kind": "stream", "label": "Change feed", "col": 3, "row": 3, "what": "Announces that a folder has a new change.", "why": "The file service should not need to know which devices are connected.", "fails": "Devices are not woken up, so they fall back to checking every few minutes.", "alternatives": [{"name": "Call the notification servers directly", "tradeoff": "One less part, but each server must be tried."}]},
+    {"id": "notify", "kind": "websocket", "label": "Notification servers", "col": 4, "row": 3, "what": "Hold an idle connection to each device and tell it when something changed.", "why": "Ten million devices asking every few seconds would be mostly wasted requests.", "fails": "Devices reconnect after a random delay and ask for changes.", "alternatives": [{"name": "Polling every minute", "tradeoff": "No open connections, but slower and more load."}]}
+  ],
+  "edges": [
+    {"from": "laptop", "to": "meta", "label": "commit file"},
+    {"from": "laptop", "to": "blocks", "label": "upload blocks"},
+    {"from": "blocks", "to": "store", "label": "read and write"},
+    {"from": "blocks", "to": "index", "label": "find block"},
+    {"from": "meta", "to": "blocks", "label": "which are missing?"},
+    {"from": "meta", "to": "access", "label": "allowed?"},
+    {"from": "meta", "to": "db", "label": "save version"},
+    {"from": "meta", "to": "changes", "label": "folder changed"},
+    {"from": "changes", "to": "notify", "label": "folder changed"},
+    {"from": "notify", "to": "phone", "label": "wake up"},
+    {"from": "phone", "to": "meta", "label": "get changes"},
+    {"from": "phone", "to": "blocks", "label": "download blocks"}
+  ],
+  "flows": [
+    {"id": "save", "title": "Save a changed file", "steps": [
+      {"from": "laptop", "to": "meta", "text": "The laptop says: report.pdf is now these 25 blocks."},
+      {"from": "meta", "to": "access", "text": "It checks that this user may write to the folder."},
+      {"from": "meta", "to": "blocks", "text": "It asks which of those blocks are not stored yet."},
+      {"from": "blocks", "to": "index", "text": "24 are known and one is new."},
+      {"from": "meta", "to": "laptop", "text": "Please upload this one."},
+      {"from": "laptop", "to": "blocks", "text": "The laptop uploads 4 MB instead of 100 MB."},
+      {"from": "blocks", "to": "store", "text": "The service checks the hash and stores the block."},
+      {"from": "blocks", "to": "index", "text": "It records where the block is."},
+      {"from": "laptop", "to": "meta", "text": "The laptop commits again."},
+      {"from": "meta", "to": "db", "text": "Nothing is missing now, so the new version is saved with the next change number."},
+      {"from": "meta", "to": "changes", "text": "The folder has changed."}
+    ]},
+    {"id": "sync", "title": "Another device catches up", "steps": [
+      {"from": "changes", "to": "notify", "text": "The notification servers hear about the change."},
+      {"from": "notify", "to": "phone", "text": "The phone is told that something in this folder is new."},
+      {"from": "phone", "to": "meta", "text": "It asks for all changes after number 812."},
+      {"from": "meta", "to": "db", "text": "One new version is found."},
+      {"from": "meta", "to": "phone", "text": "The phone gets the file's list of blocks."},
+      {"from": "phone", "to": "blocks", "text": "It downloads only the block it does not have."},
+      {"from": "blocks", "to": "store", "text": "The bytes are read from storage."},
+      {"from": "blocks", "to": "phone", "text": "The phone rebuilds the file and swaps it in."}
+    ]}
+  ],
+  "deepDives": [
+    {"title": "Why blocks named by their hash", "body": "If the name comes from the content, a block can never be out of date, and the same content is stored once. You can check a download by hashing it. The cost: inserting one byte at the start of a file shifts every fixed 4 MB block. Cutting where the content itself matches a pattern avoids that, with more computing on the device."},
+    {"title": "Two people edit at once", "body": "Both devices start from version 7. The first commit becomes version 8. The second still says it is based on 7, so the server refuses it. The device then saves its file as a conflicted copy, and people sort it out. Merging works for text, but not for arbitrary files."},
+    {"title": "Duplicates across users", "body": "If a million people store the same installer, one copy is enough. But there is a trap: if the server says it already has this block, a stranger learns that someone has the file, or could claim a file by knowing only its hash. Sharing copies only within one account or company is the safe choice."},
+    {"title": "Deleting for real", "body": "A block may be part of many files and old versions. A background job looks for blocks no version refers to, waits several days, then deletes them. The wait protects blocks that are being uploaded but are not yet committed."}
+  ],
+  "tradeoffs": [
+    {"choice": "Fixed 4 MB blocks", "instead": "Whole files", "because": "Small edits and broken uploads resend one block, at the cost of tracking lists of hashes."},
+    {"choice": "Separate file records and bytes", "instead": "One store for both", "because": "Records need transactions, and bytes need cheap space. No single store is best at both."},
+    {"choice": "Keep both copies on conflict", "instead": "Last write wins", "because": "Silently losing someone's work is the worst outcome for a storage product."}
+  ],
+  "terms": [
+    {"term": "Block", "meaning": "A piece of a file, up to 4 MB here."},
+    {"term": "Hash", "meaning": "A short fingerprint computed from content. Different content gives a different hash in practice."},
+    {"term": "Deduplication", "meaning": "Storing identical content only once."},
+    {"term": "Garbage collection", "meaning": "Finding and deleting data that nothing refers to."}
+  ],
+  "practice": {
+    "prompt": "Design a service that keeps folders in sync across devices for 10 million users. Editing one page of a 1 GB file should not resend 1 GB, and other devices should start updating within seconds. No file may ever be lost.",
+    "hints": ["What is the smallest thing you could send when part of a file changes?", "How can a server know it already has some content without receiving it?", "A phone was off for a week. What one number lets it catch up?", "File names and file bytes have very different needs. Should one store hold both?"],
+    "distractors": [
+      {"id": "x-cdn", "kind": "cdn", "label": "CDN", "whyNot": "Private files are read by a few devices, so an edge cache would almost never be hit."},
+      {"id": "x-blob", "kind": "sql-db", "label": "File bytes in SQL", "whyNot": "200 PB of bytes in a transactional database would cost far more and gain nothing."},
+      {"id": "x-search", "kind": "search-index", "label": "Full-text search index", "whyNot": "Searching inside files is a useful extra, but syncing folders does not need it."},
+      {"id": "x-cron", "kind": "scheduler", "label": "Nightly sync job", "whyNot": "Changes should show up in seconds, not the next morning."}
+    ],
+    "optionalNodes": ["access", "index"],
+    "acceptedEdges": [
+      {"from": "laptop", "to": "notify", "note": "Correct. The laptop is also a device that receives changes."},
+      {"from": "blocks", "to": "access", "note": "Fine if the block service checks permission too."},
+      {"from": "access", "to": "db", "note": "Fine. Folder members have to be stored somewhere."},
+      {"from": "meta", "to": "index", "note": "Fine if the file service looks up blocks itself."},
+      {"from": "meta", "to": "notify", "note": "Fine at small scale, without a feed in between."},
+      {"from": "laptop", "to": "store", "note": "Fine with short-lived upload URLs."}
+    ]
+  },
+  "sources": [
+    {"title": "Dropbox: Streaming file synchronization", "url": "https://dropbox.tech/infrastructure/streaming-file-synchronization"},
+    {"title": "Dropbox: Inside the Magic Pocket", "url": "https://dropbox.tech/infrastructure/inside-the-magic-pocket"},
+    {"title": "Dropbox: Broccoli, syncing faster by syncing less", "url": "https://dropbox.tech/infrastructure/-broccoli--syncing-faster-by-syncing-less"}
+  ]
+}
